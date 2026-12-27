@@ -95,11 +95,12 @@ SQLite to S3
 
 ### How does performance compare to regular Git?
 
-For small-to-medium repositories, performance is comparable. The SQLite
-overhead is minimal for most operations. However:
-- Large repositories with thousands of objects may be slower
-- Pack files aren't implemented yet, so storage is less efficient
-- Clone operations might be slower than optimized Git servers
+Pushing or fetching a commit takes about as long as it does with a bare repository, however
+long the history is. However:
+- Objects are stored whole, so a database can be 15 times the size of a packed repository
+- First pushes and clones of repositories with thousands of commits take two to three times as long
+
+Run `src/bench.py` to measure it on your own repositories.
 
 **git-remote-sqlite** is currently proitizing simplicity and trying new stuff over raw performance.
 

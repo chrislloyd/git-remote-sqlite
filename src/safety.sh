@@ -183,6 +183,71 @@ test_push_by_revision() {
   assert_clones
 }
 
+test_fetch_ignores_stray_objects() {
+  git init -q r; cd r; commit a 1; git push -q "$URL" main
+  git clone -q -b main "$URL" ../clone
+  commit a 2; commit b 1; git push -q "$URL" main
+  # As if an earlier fetch stopped after writing the newest commit and its tree
+  for object in HEAD 'HEAD^{tree}' HEAD~1; do
+    git cat-file "$(git cat-file -t "$object")" "$object" |
+      git -C ../clone hash-object -w -t "$(git cat-file -t "$object")" --stdin >/dev/null
+  done
+  cd ../clone; git pull -q || die "fetch failed"
+  git fsck --full >/dev/null 2>&1 || die "clone is incomplete"
+  [ "$(cat b)" = 1 ] || die "wrong content"
+}
+
+test_fetch_follows_tags_and_merges() {
+  git init -q r; cd r; commit a 1; git push -q "$URL" main
+  git clone -q -b main "$URL" ../clone
+  git checkout -q -b side; mkdir -p d/e; echo 1 >d/e/f; git add d; git commit -qm side
+  git checkout -q main; commit a 2; git merge -q -m merge side; git tag -a v1 -m v1
+  git push -q "$URL" main v1
+  cd ../clone; git pull -q; [ "$(cat d/e/f)" = 1 ] || die "merged file is missing"
+  [ "$(git cat-file -t v1)" = tag ] || die "tag wasn't followed"
+  git fsck --full >/dev/null 2>&1 || die "clone is incomplete"
+}
+
+test_big_fetch_is_one_pack() {
+  git init -q r; cd r; commit a 1; git push -q "$URL" main
+  git clone -q -b main "$URL" ../clone
+  for i in $(seq 150); do echo "$i" >"f$i"; done; git add .; git commit -qm many
+  git push -q "$URL" main
+  cd ../clone; git pull -q
+  [ "$(ls .git/objects/pack/*.pack | wc -l)" -eq 1 ] || die "expected one pack"
+  git fsck --full --strict >/dev/null 2>&1 || die "clone is damaged"
+  [ "$(cat f150)" = 150 ] || die "wrong content"
+}
+
+test_damaged_object_is_not_fetched() {
+  git init -q r; cd r; commit a 1; for i in $(seq 150); do echo "$i" >"f$i"; done
+  git add .; git commit -qm many; git push -q "$URL" main
+  sqlite3 "${URL#sqlite://}" "UPDATE git_objects SET data = 'wrong' WHERE sha = '$(git rev-parse HEAD:f9)'"
+  if git clone -q "$URL" ../clone 2>err; then die "clone accepted a damaged object"; fi
+}
+
+# Older versions could store a repository with objects missing
+test_push_repairs_an_old_database() {
+  git init -q r; cd r; commit a 1; commit a 2; git push -q "$URL" main
+  sqlite3 "${URL#sqlite://}" "DELETE FROM git_objects WHERE sha = '$(git rev-parse HEAD~1:a)';
+    DELETE FROM git_config WHERE key = 'sqlite.whole'"
+  commit a 3; git push -q "$URL" main
+  assert_clones
+}
+
+# A push or fetch of one commit shouldn't touch the rest of the history
+test_work_does_not_grow_with_history() {
+  git init -q r; cd r; for i in $(seq 60); do commit a "$i"; done; git push -q "$URL" main
+  git clone -q -b main "$URL" ../clone
+  commit a new
+  GIT_REMOTE_SQLITE_STATS="$PWD/../push" git push -q "$URL" main
+  GIT_REMOTE_SQLITE_STATS="$PWD/../fetch" git -C ../clone fetch -q
+  for f in ../push ../fetch; do
+    n=$(tr -c '0-9\n' ' ' <"$f" | awk '{for (i = 1; i <= NF; i++) n += $i} END {print n}')
+    [ "$n" -lt 30 ] || die "touched $n objects: $(cat "$f")"
+  done
+}
+
 # --
 
 failed=0

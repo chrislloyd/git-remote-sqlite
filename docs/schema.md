@@ -60,3 +60,5 @@
 |--|--|--|--|
 | `key` | TEXT | PRIMARY KEY | Configuration key |
 | `value` | TEXT | NOT NULL | Configuration value |
+
+`sqlite.whole` is set by the first push. It's `true` if every object's references are in the database, which lets later pushes stop at objects that are already there. Versions before it existed could leave objects out, so an older database is checked once. If it's `false`, every push walks the whole history. Unset it to check again.

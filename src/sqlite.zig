@@ -1,6 +1,7 @@
 const std = @import("std");
 const assert = std.debug.assert;
 const builtin = @import("builtin");
+const git = @import("git.zig");
 const stats = &@import("stats.zig").stats;
 const c = @cImport({
     @cInclude("sqlite3.h");
@@ -270,6 +271,12 @@ pub const Statement = struct {
         return ResultSet{ .stmt = self.stmt };
     }
 
+    /// Make ready to run again, and let go of any lock
+    pub fn reset(self: *Statement) void {
+        _ = c.sqlite3_reset(self.stmt);
+        _ = c.sqlite3_clear_bindings(self.stmt);
+    }
+
     pub fn finalize(self: *Statement) void {
         _ = c.sqlite3_finalize(self.stmt);
     }
@@ -460,6 +467,10 @@ pub const ConfigDatabase = struct {
 /// SQLite implementation for git objects storage
 pub const ObjectDatabase = struct {
     db: *Database,
+    // Prepared on first use, since these run once per object
+    has_statement: ?Statement = null,
+    read_statement: ?Statement = null,
+    write_statement: ?Statement = null,
 
     const Self = @This();
 
@@ -477,11 +488,23 @@ pub const ObjectDatabase = struct {
         return .{ .db = db };
     }
 
+    pub fn deinit(self: *Self) void {
+        for ([_]*?Statement{ &self.has_statement, &self.read_statement, &self.write_statement }) |statement| {
+            if (statement.*) |*existing| existing.finalize();
+            statement.* = null;
+        }
+    }
+
+    fn prepared(self: *Self, statement: *?Statement, comptime sql: [:0]const u8) SQLiteError!*Statement {
+        if (statement.* == null) statement.* = try self.db.prepare(sql);
+        return &statement.*.?;
+    }
+
     /// Write a git object to the database
     pub fn writeObject(self: *Self, sha: []const u8, object_type: ObjectType, data: []const u8) DatabaseError!void {
         stats.db_written += 1;
-        var stmt = self.db.prepare("INSERT OR REPLACE INTO git_objects (sha, type, data) VALUES (?, ?, ?)") catch return DatabaseError.WriteFailed;
-        defer stmt.finalize();
+        const stmt = self.prepared(&self.write_statement, "INSERT OR REPLACE INTO git_objects (sha, type, data) VALUES (?, ?, ?)") catch return DatabaseError.WriteFailed;
+        defer stmt.reset();
 
         stmt.bindText(1, sha);
         stmt.bindText(2, object_type.toString());
@@ -497,8 +520,8 @@ pub const ObjectDatabase = struct {
     /// Check if an object exists
     pub fn hasObject(self: *Self, sha: []const u8) DatabaseError!bool {
         stats.db_checked += 1;
-        var stmt = self.db.prepare("SELECT 1 FROM git_objects WHERE sha = ?") catch return DatabaseError.ReadFailed;
-        defer stmt.finalize();
+        const stmt = self.prepared(&self.has_statement, "SELECT 1 FROM git_objects WHERE sha = ?") catch return DatabaseError.ReadFailed;
+        defer stmt.reset();
 
         stmt.bindText(1, sha);
         var results = stmt.execute();
@@ -508,8 +531,8 @@ pub const ObjectDatabase = struct {
     /// Read object data by SHA
     pub fn readObject(self: *Self, allocator: std.mem.Allocator, sha: []const u8) DatabaseError!?Object {
         stats.db_read += 1;
-        var stmt = self.db.prepare("SELECT type, data FROM git_objects WHERE sha = ?") catch return DatabaseError.ReadFailed;
-        defer stmt.finalize();
+        const stmt = self.prepared(&self.read_statement, "SELECT type, data FROM git_objects WHERE sha = ?") catch return DatabaseError.ReadFailed;
+        defer stmt.reset();
 
         stmt.bindText(1, sha);
         var results = stmt.execute();
@@ -528,9 +551,51 @@ pub const ObjectDatabase = struct {
         return null;
     }
 
-    /// Iterate over objects of a specific type
-    pub fn iterateObjectsByType(self: *Self, allocator: std.mem.Allocator, object_type: ObjectType) DatabaseError![][]const u8 {
-        return self.db.allText(allocator, "SELECT sha FROM git_objects WHERE type = ? ORDER BY sha", &[_][]const u8{object_type.toString()}) catch return DatabaseError.ReadFailed;
+    /// Read an annotated tag, or null if the SHA is anything else
+    pub fn readTag(self: *Self, allocator: std.mem.Allocator, sha: []const u8) DatabaseError!?[]const u8 {
+        return self.db.oneText(allocator, "SELECT data FROM git_objects WHERE sha = ? AND type = 'tag'", &[_][]const u8{sha}) catch return DatabaseError.ReadFailed;
+    }
+
+    /// Whether every object's references are in the database too. Reads every commit, tag and tree.
+    pub fn isWhole(self: *Self, allocator: std.mem.Allocator) DatabaseError!bool {
+        var arena = std.heap.ArenaAllocator.init(allocator);
+        defer arena.deinit();
+
+        var present = std.AutoHashMap([20]u8, void).init(arena.allocator());
+        var shas = self.db.prepare("SELECT sha FROM git_objects") catch return DatabaseError.ReadFailed;
+        defer shas.finalize();
+        var sha_rows = shas.execute();
+        while (sha_rows.next() catch return DatabaseError.ReadFailed) {
+            var oid: [20]u8 = undefined;
+            _ = std.fmt.hexToBytes(&oid, sha_rows.columnText(0) orelse return false) catch return false;
+            present.put(oid, {}) catch return DatabaseError.ReadFailed;
+        }
+
+        var parents = self.db.prepare("SELECT type, data FROM git_objects WHERE type != 'blob'") catch return DatabaseError.ReadFailed;
+        defer parents.finalize();
+        var rows = parents.execute();
+        while (rows.next() catch return DatabaseError.ReadFailed) {
+            stats.db_read += 1;
+            const object_type = ObjectType.fromString(rows.columnText(0) orelse return false) orelse return false;
+            const data = rows.columnBlob(1) orelse return false;
+            switch (object_type) {
+                .blob => {},
+                .commit => {
+                    const commit = git.CommitHeader.parse(data) catch return false;
+                    if (!present.contains(commit.tree)) return false;
+                    var iterator = commit.parents();
+                    while (iterator.next() catch return false) |parent| if (!present.contains(parent)) return false;
+                },
+                .tag => if (!present.contains(git.tagTarget(data) catch return false)) return false,
+                .tree => {
+                    var entries = git.TreeEntries{ .data = data };
+                    while (entries.next() catch return false) |entry| {
+                        if (entry.kind != .submodule and !present.contains(entry.oid)) return false;
+                    }
+                },
+            }
+        }
+        return true;
     }
 
     /// Get total object count
@@ -716,6 +781,7 @@ test "ObjectDatabase store and get" {
     defer db.close();
 
     var object_db = try ObjectDatabase.init(&db);
+    defer object_db.deinit();
 
     const sha = "abcdef1234567890abcdef1234567890abcdef12";
     const object_type = ObjectType.blob;
@@ -737,6 +803,7 @@ test "ObjectDatabase stores empty objects" {
     defer db.close();
 
     var object_db = try ObjectDatabase.init(&db);
+    defer object_db.deinit();
 
     const sha = "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391";
     try object_db.writeObject(sha, ObjectType.blob, "");
@@ -746,12 +813,29 @@ test "ObjectDatabase stores empty objects" {
     try testing.expectEqualStrings("", result.data);
 }
 
+test "ObjectDatabase knows when it's whole" {
+    const allocator = testing.allocator;
+    var db = try Database.open(allocator, ":memory:");
+    defer db.close();
+
+    var object_db = try ObjectDatabase.init(&db);
+    defer object_db.deinit();
+    try testing.expect(try object_db.isWhole(allocator));
+
+    const tree = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+    try object_db.writeObject("1111111111111111111111111111111111111111", .commit, "tree " ++ tree ++ "\nauthor a\n");
+    try testing.expect(!try object_db.isWhole(allocator));
+    try object_db.writeObject(tree, .tree, "");
+    try testing.expect(try object_db.isWhole(allocator));
+}
+
 test "ObjectDatabase exists" {
     const allocator = testing.allocator;
     var db = try Database.open(allocator, ":memory:");
     defer db.close();
 
     var object_db = try ObjectDatabase.init(&db);
+    defer object_db.deinit();
 
     const sha = "1111111111111111111111111111111111111111";
 

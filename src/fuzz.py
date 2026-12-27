@@ -235,6 +235,12 @@ class Differential:
             else:
                 self.fetch(c)
         verify(self.dir, self.sql, self.bare)
+        for c in self.clones:
+            p = git(c, "fsck", "--connectivity-only", check=False)
+            # Git has the empty tree built in, but fsck still misses it
+            missing = [l for l in p.stdout.decode().splitlines() if l.startswith(("missing", "broken")) and "4b825dc" not in l]
+            if missing:
+                raise Mismatch(f"{c} is incomplete: {missing}")
         return pushes
 
 

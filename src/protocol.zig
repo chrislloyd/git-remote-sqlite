@@ -37,14 +37,17 @@ pub const Command = union(enum) {
         }
     };
 
+    /// A batch of objects to fetch, answered once
     pub const Fetch = struct {
-        sha1: []const u8,
-        name: []const u8,
+        shas: []const []const u8,
 
         pub fn format(self: Fetch, comptime fmt: []const u8, options: std.fmt.FormatOptions, writer: anytype) !void {
             _ = fmt;
             _ = options;
-            try writer.print("fetch {s} {s}", .{ self.sha1, self.name });
+            for (self.shas, 0..) |sha, i| {
+                if (i > 0) try writer.writeAll("\n");
+                try writer.print("fetch {s}", .{sha});
+            }
         }
     };
 
@@ -398,8 +401,8 @@ pub fn readCommand(allocator: Allocator, reader: std.io.AnyReader) !?Command {
 /// `fetch` and `push` come in batches ended by a blank line, and get one response per batch.
 fn readBatch(allocator: Allocator, reader: std.io.AnyReader, first: Command) !Command {
     var buffer: [4096]u8 = undefined;
-    var refspecs = std.ArrayList([]const u8).init(allocator);
-    if (first == .push) try refspecs.appendSlice(first.push.refspecs);
+    var items = std.ArrayList([]const u8).init(allocator);
+    try items.appendSlice(batchItems(first));
 
     while (try reader.readUntilDelimiterOrEof(buffer[0..], '\n')) |line| {
         const trimmed = std.mem.trim(u8, line, &std.ascii.whitespace);
@@ -407,13 +410,21 @@ fn readBatch(allocator: Allocator, reader: std.io.AnyReader, first: Command) !Co
 
         const command = try parseCommand(allocator, trimmed) orelse break;
         if (std.meta.activeTag(command) != std.meta.activeTag(first)) return ProtocolError.InvalidCommand;
-        // Fetching transfers every object, so the first `fetch` covers the whole batch
-        if (command == .push) try refspecs.appendSlice(command.push.refspecs);
+        try items.appendSlice(batchItems(command));
     }
 
     return switch (first) {
-        .push => .{ .push = .{ .refspecs = try refspecs.toOwnedSlice() } },
-        else => first,
+        .fetch => .{ .fetch = .{ .shas = try items.toOwnedSlice() } },
+        .push => .{ .push = .{ .refspecs = try items.toOwnedSlice() } },
+        else => unreachable,
+    };
+}
+
+fn batchItems(command: Command) []const []const u8 {
+    return switch (command) {
+        .fetch => |fetch| fetch.shas,
+        .push => |push| push.refspecs,
+        else => unreachable,
     };
 }
 
@@ -438,10 +449,9 @@ fn parseCommand(allocator: Allocator, line: []const u8) !?Command {
         const name = tokens.next() orelse return ProtocolError.InvalidCommand;
         assert(sha1.len > 0);
         assert(name.len > 0);
-        return .{ .fetch = .{
-            .sha1 = try allocator.dupe(u8, sha1),
-            .name = try allocator.dupe(u8, name),
-        } };
+        const shas = try allocator.alloc([]const u8, 1);
+        shas[0] = try allocator.dupe(u8, sha1);
+        return .{ .fetch = .{ .shas = shas } };
     } else if (std.mem.eql(u8, cmd, "push")) {
         // The rest of the line, since revisions like `:/fix typo` can contain spaces
         const refspec = tokens.rest();
@@ -571,8 +581,8 @@ test "readCommand parses git protocol commands" {
     try testing.expectEqual(@as(?Command.List, null), cmd2.?.list);
 
     const cmd3 = try readCommand(allocator, input_data.reader());
-    try testing.expectEqualStrings("abc123", cmd3.?.fetch.sha1);
-    try testing.expectEqualStrings("refs/heads/main", cmd3.?.fetch.name);
+    try testing.expectEqual(@as(usize, 1), cmd3.?.fetch.shas.len);
+    try testing.expectEqualStrings("abc123", cmd3.?.fetch.shas[0]);
 }
 
 test "readCommand reads a push batch as one command" {
@@ -713,6 +723,5 @@ test "arena allocator handles command memory" {
     const allocator = arena.allocator();
 
     const cmd = try parseCommand(allocator, "fetch abc123 refs/heads/main");
-    try testing.expectEqualStrings("abc123", cmd.?.fetch.sha1);
-    try testing.expectEqualStrings("refs/heads/main", cmd.?.fetch.name);
+    try testing.expectEqualStrings("abc123", cmd.?.fetch.shas[0]);
 }

@@ -6,12 +6,13 @@ const stats = &@import("stats.zig").stats;
 
 pub const c = @cImport({
     @cInclude("git2.h");
+    @cInclude("zlib.h");
 });
 
 comptime {
     const expected_git2_version = std.SemanticVersion{
         .major = 1,
-        .minor = 0,
+        .minor = 2,
         .patch = 0,
     };
     const actual_git2_version = std.SemanticVersion{
@@ -33,6 +34,7 @@ pub const GitError = error{
     ObjectLookupFailed,
     HistoryReadFailed,
     ObjectReadFailed,
+    ObjectWriteFailed,
     InvalidObjectType,
     RefspecParseFailed,
     OutOfMemory,
@@ -111,9 +113,14 @@ pub const RawOdbObject = struct {
         c.git_odb_object_free(self.obj);
     }
 
+    pub fn getSha(self: *const RawOdbObject) [40]u8 {
+        return std.fmt.bytesToHex(c.git_odb_object_id(self.obj).*.id, .lower);
+    }
+
     pub fn getData(self: *const RawOdbObject) []const u8 {
         const data = c.git_odb_object_data(self.obj);
         const size = c.git_odb_object_size(self.obj);
+        if (size == 0) return "";
         return @as([*]const u8, @ptrCast(data))[0..size];
     }
 
@@ -128,62 +135,80 @@ pub const RawOdbObject = struct {
     }
 };
 
-pub const RawTree = struct {
-    tree: *c.git_tree,
+/// The parts of a commit that point to other objects. Read by hand since libgit2 hides parents
+/// past a shallow boundary, and only reads commits the repository has.
+pub const CommitHeader = struct {
+    tree: [20]u8,
+    rest: []const u8,
 
-    pub fn lookup(repo: *RawRepository, oid: *const RawOid) GitError!RawTree {
-        var tree: ?*c.git_tree = null;
-        if (c.git_tree_lookup(&tree, repo.repo, &oid.oid) < 0) {
-            return GitError.ObjectLookupFailed;
+    pub fn parse(data: []const u8) GitError!CommitHeader {
+        if (data.len < 46 or !std.mem.startsWith(u8, data, "tree ")) return GitError.ObjectReadFailed;
+        return .{ .tree = try parseHex(data[5..45]), .rest = data[46..] };
+    }
+
+    pub fn parents(self: CommitHeader) Parents {
+        return .{ .rest = self.rest };
+    }
+
+    pub const Parents = struct {
+        rest: []const u8,
+
+        pub fn next(self: *Parents) GitError!?[20]u8 {
+            if (!std.mem.startsWith(u8, self.rest, "parent ")) return null;
+            if (self.rest.len < 48) return GitError.ObjectReadFailed;
+            defer self.rest = self.rest[48..];
+            return try parseHex(self.rest[7..47]);
         }
-        return RawTree{ .tree = tree.? };
-    }
+    };
+};
 
-    pub fn deinit(self: *RawTree) void {
-        c.git_tree_free(self.tree);
-    }
+pub const TreeEntries = struct {
+    data: []const u8,
 
-    pub fn getId(self: *const RawTree) RawOid {
-        const oid = c.git_tree_id(self.tree);
-        return RawOid{ .oid = oid.* };
-    }
+    pub const Entry = struct {
+        name: []const u8,
+        kind: enum { blob, submodule, tree },
+        oid: [20]u8,
+    };
 
-    pub fn entryCount(self: *const RawTree) usize {
-        return c.git_tree_entrycount(self.tree);
-    }
+    pub fn next(self: *TreeEntries) GitError!?Entry {
+        if (self.data.len == 0) return null;
+        const space = std.mem.indexOfScalar(u8, self.data, ' ') orelse return GitError.ObjectReadFailed;
+        const nul = std.mem.indexOfScalarPos(u8, self.data, space, 0) orelse return GitError.ObjectReadFailed;
+        const end = nul + 21;
+        if (end > self.data.len) return GitError.ObjectReadFailed;
 
-    pub fn getEntryByIndex(self: *const RawTree, index: usize) ?RawTreeEntry {
-        if (c.git_tree_entry_byindex(self.tree, index)) |entry| {
-            return RawTreeEntry{ .entry = entry };
-        }
-        return null;
+        const mode = std.fmt.parseInt(u32, self.data[0..space], 8) catch return GitError.ObjectReadFailed;
+        defer self.data = self.data[end..];
+        return .{
+            .name = self.data[space + 1 .. nul],
+            .kind = switch (mode & 0o170000) {
+                0o040000 => .tree,
+                0o160000 => .submodule,
+                else => .blob,
+            },
+            .oid = self.data[nul + 1 ..][0..20].*,
+        };
     }
 };
 
-pub const RawTreeEntry = struct {
-    entry: *const c.git_tree_entry,
+pub fn tagTarget(data: []const u8) GitError![20]u8 {
+    if (data.len < 47 or !std.mem.startsWith(u8, data, "object ")) return GitError.ObjectReadFailed;
+    return parseHex(data[7..47]);
+}
 
-    pub fn getId(self: *const RawTreeEntry) RawOid {
-        const oid = c.git_tree_entry_id(self.entry);
-        return RawOid{ .oid = oid.* };
-    }
+fn parseHex(hex: *const [40]u8) GitError![20]u8 {
+    var oid: [20]u8 = undefined;
+    _ = std.fmt.hexToBytes(&oid, hex) catch return GitError.ObjectReadFailed;
+    return oid;
+}
 
-    pub fn getType(self: *const RawTreeEntry) c_int {
-        return c.git_tree_entry_type(self.entry);
-    }
-
-    pub fn isSubmodule(self: *const RawTreeEntry) bool {
-        return self.getType() == c.GIT_OBJECT_COMMIT;
-    }
-};
-
-fn tagTarget(repo: *RawRepository, oid: *const RawOid) GitError!RawOid {
-    var tag: ?*c.git_tag = null;
-    if (c.git_tag_lookup(&tag, repo.repo, &oid.oid) < 0) {
-        return GitError.ObjectLookupFailed;
-    }
-    defer c.git_tag_free(tag);
-    return RawOid{ .oid = c.git_tag_target_id(tag).* };
+pub fn objectTypeId(object_type: []const u8) GitError!c.git_object_t {
+    if (std.mem.eql(u8, object_type, "blob")) return c.GIT_OBJECT_BLOB;
+    if (std.mem.eql(u8, object_type, "commit")) return c.GIT_OBJECT_COMMIT;
+    if (std.mem.eql(u8, object_type, "tag")) return c.GIT_OBJECT_TAG;
+    if (std.mem.eql(u8, object_type, "tree")) return c.GIT_OBJECT_TREE;
+    return GitError.InvalidObjectType;
 }
 
 pub fn resolveRefRaw(repo: *RawRepository, ref_name: [:0]const u8) GitError!RawOid {
@@ -202,23 +227,14 @@ pub fn resolveRefRaw(repo: *RawRepository, ref_name: [:0]const u8) GitError!RawO
 
 pub fn writeObjectRaw(repo: *RawRepository, obj_type: []const u8, data: []const u8) GitError!RawOid {
     stats.repo_written += 1;
-    const odb = repo.getOdb() catch return GitError.ObjectReadFailed;
+    const odb = try repo.getOdb();
     defer c.git_odb_free(odb);
 
-    const type_id = if (std.mem.eql(u8, obj_type, "commit"))
-        c.GIT_OBJECT_COMMIT
-    else if (std.mem.eql(u8, obj_type, "tree"))
-        c.GIT_OBJECT_TREE
-    else if (std.mem.eql(u8, obj_type, "blob"))
-        c.GIT_OBJECT_BLOB
-    else if (std.mem.eql(u8, obj_type, "tag"))
-        c.GIT_OBJECT_TAG
-    else
-        return GitError.InvalidObjectType;
+    const type_id = try objectTypeId(obj_type);
 
     var oid: c.git_oid = undefined;
     if (c.git_odb_write(&oid, odb, data.ptr, data.len, type_id) < 0) {
-        return GitError.ObjectReadFailed;
+        return GitError.ObjectWriteFailed;
     }
 
     return RawOid{ .oid = oid };
@@ -257,24 +273,6 @@ pub const Repository = struct {
         return self.allocator.dupe(u8, oid_str[0..40]) catch return GitError.RefResolveFailed;
     }
 
-    pub fn getObjectData(self: *Repository, oid_str: []const u8) GitError!ObjectData {
-        assert(oid_str.len == 40);
-        const oid = try RawOid.fromStr(oid_str);
-        const odb = try self.raw.getOdb();
-        defer c.git_odb_free(odb);
-
-        var raw_obj = try RawOdbObject.read(odb, &oid);
-        defer raw_obj.deinit();
-
-        const data = self.allocator.dupe(u8, raw_obj.getData()) catch return GitError.ObjectReadFailed;
-        return ObjectData{
-            .data = data,
-            .object_type = raw_obj.getType(),
-            .oid = oid_str,
-            .allocator = self.allocator,
-        };
-    }
-
     pub fn hasObject(self: *Repository, oid_str: []const u8) GitError!bool {
         const oid = try RawOid.fromStr(oid_str);
         const odb = try self.raw.getOdb();
@@ -301,34 +299,28 @@ pub const Repository = struct {
         };
     }
 
+    /// Add to `dangling` any of `commits`, and their ancestors, that no ref can reach
+    pub fn findDangling(self: *Repository, allocator: std.mem.Allocator, commits: []const [20]u8, dangling: *std.AutoHashMapUnmanaged([20]u8, void)) GitError!void {
+        var walker: ?*c.git_revwalk = null;
+        if (c.git_revwalk_new(&walker, self.raw.repo) < 0) return GitError.HistoryReadFailed;
+        defer c.git_revwalk_free(walker);
+
+        for (commits) |commit| {
+            if (c.git_revwalk_push(walker, &c.git_oid{ .id = commit }) < 0) return GitError.HistoryReadFailed;
+        }
+        _ = c.git_revwalk_hide_head(walker); // Fails if HEAD is unborn
+        if (c.git_revwalk_hide_glob(walker, "refs/*") < 0) return GitError.HistoryReadFailed;
+
+        var oid: c.git_oid = undefined;
+        while (true) switch (c.git_revwalk_next(&oid, walker)) {
+            0 => try dangling.put(allocator, oid.id, {}),
+            c.GIT_ITEROVER => return,
+            else => return GitError.HistoryReadFailed,
+        };
+    }
+
     pub fn walkObjects(self: *Repository) ObjectIterator {
         return ObjectIterator.init(self.allocator, &self.raw);
-    }
-};
-
-pub const ObjectData = struct {
-    data: []const u8,
-    object_type: []const u8,
-    oid: []const u8,
-    allocator: std.mem.Allocator,
-
-    pub fn deinit(self: *ObjectData) void {
-        self.allocator.free(self.data);
-    }
-};
-
-pub const ObjectWriter = struct {
-    repo: *Repository,
-
-    pub fn init(repo: *Repository) ObjectWriter {
-        return ObjectWriter{ .repo = repo };
-    }
-
-    pub fn writeObject(self: *ObjectWriter, obj_type: []const u8, data: []const u8) GitError![]const u8 {
-        const oid = try writeObjectRaw(&self.repo.raw, obj_type, data);
-        var oid_str: [41]u8 = undefined;
-        oid.toString(&oid_str);
-        return self.repo.allocator.dupe(u8, oid_str[0..40]) catch return GitError.ObjectReadFailed;
     }
 };
 
@@ -350,92 +342,86 @@ pub const Refspec = struct {
     }
 };
 
-/// Walks every object reachable from the starting objects, which can be of any type.
+/// Reads every object reachable from the starting objects, which can be of any type.
 /// Objects seen from an earlier start are skipped.
 pub const ObjectIterator = struct {
-    allocator: std.mem.Allocator,
     repo: *RawRepository,
     visited: std.AutoHashMap([20]u8, void),
-    pending: std.ArrayList(RawOid),
-    /// Parents this repository doesn't have, as past the end of a shallow clone
-    missing_parents: std.ArrayList(RawOid),
+    pending: std.ArrayList(Pending),
+
+    const Pending = struct { oid: [20]u8, is_parent: bool = false };
+
+    /// What the other side has. If it's whole, then having an object means having everything
+    /// under it, and the walk can stop there.
+    pub const Known = struct {
+        context: *anyopaque,
+        has: *const fn (*anyopaque, *const [40]u8) error{DatabaseError}!bool,
+        is_whole: bool,
+    };
+
+    pub const Error = GitError || error{ DatabaseError, IncompleteHistory };
 
     pub fn init(allocator: std.mem.Allocator, repo: *RawRepository) ObjectIterator {
         return .{
-            .allocator = allocator,
             .repo = repo,
             .visited = std.AutoHashMap([20]u8, void).init(allocator),
-            .pending = std.ArrayList(RawOid).init(allocator),
-            .missing_parents = std.ArrayList(RawOid).init(allocator),
+            .pending = std.ArrayList(Pending).init(allocator),
         };
     }
 
     pub fn deinit(self: *ObjectIterator) void {
         self.visited.deinit();
         self.pending.deinit();
-        self.missing_parents.deinit();
     }
 
     pub fn start(self: *ObjectIterator, oid_str: []const u8) GitError!void {
-        try self.pending.append(try RawOid.fromStr(oid_str));
+        try self.pending.append(.{ .oid = (try RawOid.fromStr(oid_str)).oid.id });
     }
 
-    /// Fails if any reachable object other than a parent commit can't be read
-    pub fn next(self: *ObjectIterator) GitError!?[40]u8 {
-        while (self.pending.pop()) |oid| {
-            if ((try self.visited.getOrPut(oid.oid.id)).found_existing) continue;
-            try self.queueReferenced(&oid);
+    /// Next object to send, which the caller frees. Fails if one can't be read, unless it's a
+    /// parent commit that the other side has.
+    pub fn next(self: *ObjectIterator, known: Known) Error!?RawOdbObject {
+        const odb = try self.repo.getOdb();
+        defer c.git_odb_free(odb);
 
-            var oid_str: [41]u8 = undefined;
-            oid.toString(&oid_str);
-            return oid_str[0..40].*;
+        while (self.pending.pop()) |item| {
+            if ((try self.visited.getOrPut(item.oid)).found_existing) continue;
+
+            const sha = std.fmt.bytesToHex(item.oid, .lower);
+            if (known.is_whole and try known.has(known.context, &sha)) continue;
+
+            var object = RawOdbObject.read(odb, &.{ .oid = .{ .id = item.oid } }) catch |err| {
+                if (!item.is_parent) return err;
+                // Past the end of a shallow clone
+                if (!known.is_whole and try known.has(known.context, &sha)) continue;
+                return error.IncompleteHistory;
+            };
+            errdefer object.deinit();
+            try self.queueReferenced(&object);
+            return object;
         }
         return null;
     }
 
-    fn queueReferenced(self: *ObjectIterator, oid: *const RawOid) GitError!void {
-        const odb = try self.repo.getOdb();
-        defer c.git_odb_free(odb);
-
-        var size: usize = undefined;
-        var object_type: c.git_object_t = undefined;
-        if (c.git_odb_read_header(&size, &object_type, odb, &oid.oid) < 0) {
-            return GitError.ObjectLookupFailed;
-        }
-
-        stats.repo_read += 1;
-        switch (object_type) {
+    fn queueReferenced(self: *ObjectIterator, object: *const RawOdbObject) GitError!void {
+        switch (c.git_odb_object_type(object.obj)) {
             c.GIT_OBJECT_BLOB => {},
-            c.GIT_OBJECT_COMMIT => try self.queueCommit(odb, oid),
-            c.GIT_OBJECT_TAG => try self.pending.append(try tagTarget(self.repo, oid)),
+            c.GIT_OBJECT_COMMIT => {
+                const commit = try CommitHeader.parse(object.getData());
+                try self.pending.append(.{ .oid = commit.tree });
+                var parents = commit.parents();
+                while (try parents.next()) |parent| try self.pending.append(.{ .oid = parent, .is_parent = true });
+            },
+            c.GIT_OBJECT_TAG => try self.pending.append(.{ .oid = try tagTarget(object.getData()) }),
             c.GIT_OBJECT_TREE => {
-                var tree = try RawTree.lookup(self.repo, oid);
-                defer tree.deinit();
-                for (0..tree.entryCount()) |i| {
-                    const entry = tree.getEntryByIndex(i) orelse return GitError.ObjectReadFailed;
+                var entries = TreeEntries{ .data = object.getData() };
+                while (try entries.next()) |entry| {
                     // A submodule's commit lives in the submodule's own repository
-                    if (entry.isSubmodule()) continue;
-                    try self.pending.append(entry.getId());
+                    if (entry.kind == .submodule) continue;
+                    try self.pending.append(.{ .oid = entry.oid });
                 }
             },
             else => return GitError.InvalidObjectType,
-        }
-    }
-
-    /// Reads the commit's own headers, since libgit2 hides parents past a shallow boundary
-    fn queueCommit(self: *ObjectIterator, odb: *c.git_odb, oid: *const RawOid) GitError!void {
-        var object = try RawOdbObject.read(odb, oid);
-        defer object.deinit();
-
-        var lines = std.mem.splitScalar(u8, object.getData(), '\n');
-        while (lines.next()) |line| {
-            if (std.mem.startsWith(u8, line, "tree ") and line.len == 45) {
-                try self.pending.append(try RawOid.fromStr(line[5..]));
-            } else if (std.mem.startsWith(u8, line, "parent ") and line.len == 47) {
-                const parent = try RawOid.fromStr(line[7..]);
-                const known = c.git_odb_exists(odb, &parent.oid) == 1;
-                try (if (known) &self.pending else &self.missing_parents).append(parent);
-            } else break; // Tree and parents always come first
         }
     }
 };
@@ -453,18 +439,49 @@ test "ObjectIterator visits each object once" {
     const head = try repo.resolveRef("HEAD");
     defer allocator.free(head);
 
+    const Other = struct {
+        fn has(_: *anyopaque, _: *const [40]u8) error{DatabaseError}!bool {
+            return false;
+        }
+    };
+    var context: u8 = 0;
+    const known = ObjectIterator.Known{ .context = &context, .has = Other.has, .is_whole = false };
+
     var iterator = repo.walkObjects();
     defer iterator.deinit();
 
     try iterator.start(head);
-    try testing.expectEqualStrings(head, &(try iterator.next()).?);
-    var count: usize = 1;
-    while (try iterator.next()) |_| count += 1;
+    var count: usize = 0;
+    while (try iterator.next(known)) |found| : (count += 1) {
+        var object = found;
+        defer object.deinit();
+        if (count == 0) try testing.expectEqualStrings(head, &object.getSha());
+    }
     try testing.expect(count > 1);
     try testing.expectEqual(count, iterator.visited.count());
 
     try iterator.start(head);
-    try testing.expectEqual(null, try iterator.next());
+    try testing.expectEqual(null, try iterator.next(known));
+}
+
+test "CommitHeader and TreeEntries" {
+    const hex = "0123456789abcdef0123456789abcdef01234567";
+    const commit = try CommitHeader.parse("tree " ++ hex ++ "\nparent " ++ hex ++ "\nauthor a\n\nparent " ++ hex ++ "\n");
+    try testing.expectEqualStrings(hex, &std.fmt.bytesToHex(commit.tree, .lower));
+    var parents = commit.parents();
+    try testing.expect(try parents.next() != null);
+    try testing.expect(try parents.next() == null);
+    try testing.expectError(GitError.ObjectReadFailed, CommitHeader.parse("tree 123"));
+
+    var entries = TreeEntries{ .data = "40000 d\x00" ++ "a" ** 20 ++ "160000 s\x00" ++ "b" ** 20 ++ "100644 f f\x00" ++ "c" ** 20 };
+    try testing.expect((try entries.next()).?.kind == .tree);
+    try testing.expect((try entries.next()).?.kind == .submodule);
+    const file = (try entries.next()).?;
+    try testing.expect(file.kind == .blob);
+    try testing.expectEqualStrings("f f", file.name);
+    try testing.expect(try entries.next() == null);
+    var cut = TreeEntries{ .data = "100644 f\x00abc" };
+    try testing.expectError(GitError.ObjectReadFailed, cut.next());
 }
 
 test "Refspec parsing" {

@@ -1,5 +1,6 @@
 const std = @import("std");
 const sqlite = @import("sqlite.zig");
+const fetcher = @import("fetch.zig");
 const protocol = @import("protocol.zig");
 const git = @import("git.zig");
 const transport = @import("transport.zig");
@@ -20,7 +21,7 @@ pub const Remote = struct {
         DatabaseError,
         InvalidArgs,
         GitDirNotSet,
-    } || git.GitError || transport.RemoteUrlError;
+    } || fetcher.FetchError || transport.RemoteUrlError;
 
     db: *sqlite.Database,
     objects: sqlite.ObjectDatabase,
@@ -28,6 +29,7 @@ pub const Remote = struct {
     allocator: std.mem.Allocator,
     repo: *git.Repository,
     push_options: PushOptions = .{},
+    is_whole: bool = false,
     /// SHAs that --force-with-lease expects refs to have
     expected_refs: std.StringHashMapUnmanaged([]const u8) = .empty,
 
@@ -52,6 +54,7 @@ pub const Remote = struct {
     pub fn deinit(self: *Remote) void {
         self.clearExpectedRefs();
         self.expected_refs.deinit(self.allocator);
+        self.objects.deinit();
     }
 
     pub fn capabilities(_: *Remote, _: std.mem.Allocator) !protocol.Response.Capabilities {
@@ -75,9 +78,6 @@ pub const Remote = struct {
     }
 
     pub fn list(self: *Remote, allocator: std.mem.Allocator, for_push: ?protocol.Command.List) !protocol.Response.List {
-        // TODO: Handle for_push differently - might want to show different refs for push vs fetch
-        _ = for_push;
-
         // Check if the git_refs table exists, if not return empty list
         const table_count_str = self.db.oneText(allocator, "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='git_refs'", &[_][]const u8{}) catch {
             // If we can't even query sqlite_master, return empty list
@@ -115,51 +115,37 @@ pub const Remote = struct {
                     .sha1 = try allocator.dupe(u8, ref.sha),
                     .symref_target = null,
                 });
+                // Lets git follow annotated tags to commits it fetches
+                if (for_push == null and std.mem.startsWith(u8, ref.name, "refs/tags/")) {
+                    if (try self.peelTag(allocator, ref.sha)) |target| {
+                        try refs.append(.{
+                            .name = try std.fmt.allocPrint(allocator, "{s}^{{}}", .{ref.name}),
+                            .sha1 = target,
+                            .symref_target = null,
+                        });
+                    }
+                }
             }
         }
 
         return .{ .refs = try refs.toOwnedSlice() };
     }
 
-    pub fn fetch(self: *Remote, allocator: std.mem.Allocator, fetch_cmd: protocol.Command.Fetch) Error!protocol.Response.Fetch {
-        // TODO: Use fetch_cmd.sha1 and fetch_cmd.name for selective fetching instead of all objects
-        _ = fetch_cmd;
-
-        // Use the injected repository for fetch operations
-        const repo = self.repo;
-
-        var object_writer = git.ObjectWriter.init(repo);
-
-        // Database transaction management
-        self.db.exec("BEGIN TRANSACTION") catch return Error.DatabaseError;
-        errdefer _ = self.db.exec("ROLLBACK") catch {};
-
-        // Get all object types and transfer them
-        const object_types = [_]sqlite.ObjectType{ .blob, .tree, .commit, .tag };
-
-        for (object_types) |obj_type| {
-            const shas = self.objects.iterateObjectsByType(allocator, obj_type) catch return Error.DatabaseError;
-            defer {
-                for (shas) |sha| {
-                    allocator.free(sha);
-                }
-                allocator.free(shas);
-            }
-
-            for (shas) |sha| {
-                const object_data = (self.objects.readObject(allocator, sha) catch return Error.DatabaseError) orelse return Error.DatabaseError;
-                defer object_data.deinit(allocator);
-
-                const written_sha = try object_writer.writeObject(object_data.object_type.toString(), object_data.data);
-                defer repo.allocator.free(written_sha);
-
-                // Verify the SHA matches
-                if (!std.mem.eql(u8, sha, written_sha)) {
-                    return Error.DatabaseError;
-                }
-            }
+    /// What an annotated tag comes down to, or null if it's not one
+    fn peelTag(self: *Remote, allocator: std.mem.Allocator, sha: []const u8) !?[]const u8 {
+        var target: ?[]const u8 = null;
+        while (true) {
+            const data = (self.objects.readTag(allocator, target orelse sha) catch return Error.DatabaseError) orelse return target;
+            defer allocator.free(data);
+            target = try allocator.dupe(u8, &std.fmt.bytesToHex(try git.tagTarget(data), .lower));
         }
+    }
 
+    pub fn fetch(self: *Remote, _: std.mem.Allocator, fetch_cmd: protocol.Command.Fetch) Error!protocol.Response.Fetch {
+        // One transaction, so a push part way through can't change what we see
+        self.db.exec("BEGIN TRANSACTION") catch return Error.DatabaseError;
+        errdefer self.db.exec("ROLLBACK") catch {};
+        try fetcher.fetch(self.allocator, &self.objects, self.repo, fetch_cmd.shas);
         self.db.exec("COMMIT") catch return Error.DatabaseError;
 
         return .complete;
@@ -200,6 +186,7 @@ pub const Remote = struct {
         // Lock before reading refs, so nobody can move one between our check and our write
         self.db.exec("BEGIN IMMEDIATE") catch return Error.DatabaseError;
         errdefer self.db.exec("ROLLBACK") catch {};
+        self.is_whole = try self.checkWhole(allocator);
 
         var rejected = false;
         for (push_cmd.refspecs, results) |refspec, *result| {
@@ -300,38 +287,41 @@ pub const Remote = struct {
         return null;
     }
 
-    fn storeReachable(self: *Remote, sha: []const u8, objects: *git.ObjectIterator) (Error || error{IncompleteHistory})!void {
+    fn storeReachable(self: *Remote, sha: []const u8, objects: *git.ObjectIterator) git.ObjectIterator.Error!void {
+        const known = git.ObjectIterator.Known{ .context = self, .has = hasObject, .is_whole = self.is_whole };
         try objects.start(sha);
-        while (try objects.next()) |object_sha| {
-            try self.storeObject(&object_sha);
-        }
+        while (try objects.next(known)) |found| {
+            var object = found;
+            defer object.deinit();
 
-        // Fine to lack a parent here if the database already has it
-        for (objects.missing_parents.items) |parent| {
-            var parent_sha: [41]u8 = undefined;
-            parent.toString(&parent_sha);
-            const exists = self.objects.hasObject(parent_sha[0..40]) catch return Error.DatabaseError;
-            if (!exists) return error.IncompleteHistory;
+            const object_sha = object.getSha();
+            // The walk only stops at objects the database has if the database is whole
+            if (!self.is_whole and try hasObject(self, &object_sha)) continue;
+            const object_type = sqlite.ObjectType.fromString(object.getType()) orelse return git.GitError.InvalidObjectType;
+            self.objects.writeObject(&object_sha, object_type, object.getData()) catch return Error.DatabaseError;
         }
     }
 
-    fn storeObject(self: *Remote, sha: []const u8) Error!void {
-        // Check if object already exists to avoid redundant work
-        if (self.objects.hasObject(sha) catch return Error.DatabaseError) {
-            return; // Object already stored
+    fn hasObject(context: *anyopaque, sha: *const [40]u8) error{DatabaseError}!bool {
+        const self: *Remote = @ptrCast(@alignCast(context));
+        return self.objects.hasObject(sha) catch Error.DatabaseError;
+    }
+
+    /// Whether having an object means having everything it refers to, so that a push can skip
+    /// what's already there. Pushes keep this true, but older versions could store a repository
+    /// with objects missing. So check once, and note the answer in the config.
+    fn checkWhole(self: *Remote, allocator: std.mem.Allocator) Error!bool {
+        var config = sqlite.ConfigDatabase.init(self.db) catch return Error.DatabaseError;
+        if (config.readConfig(allocator, WHOLE_KEY) catch return Error.DatabaseError) |value| {
+            return std.mem.eql(u8, value, "true");
         }
-
-        // Get object data from repository
-        var object_data = try self.repo.getObjectData(sha);
-        defer object_data.deinit();
-
-        // Store in database
-        const parsed_type = sqlite.ObjectType.fromString(object_data.object_type) orelse {
-            return Error.DatabaseError;
-        };
-        self.objects.writeObject(sha, parsed_type, object_data.data) catch return Error.DatabaseError;
+        const is_whole = self.objects.isWhole(self.allocator) catch return Error.DatabaseError;
+        config.writeConfig(WHOLE_KEY, if (is_whole) "true" else "false") catch return Error.DatabaseError;
+        return is_whole;
     }
 };
+
+const WHOLE_KEY = "sqlite.whole";
 
 fn refType(name: []const u8) []const u8 {
     if (std.mem.startsWith(u8, name, "refs/tags/")) return "tag";

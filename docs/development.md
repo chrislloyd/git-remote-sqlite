@@ -4,7 +4,8 @@
 
 * [Zig](https://ziglang.org) 0.14.0
 * [SQLite](https://www.sqlite.org) >= 3.0.0
-* [libgit2](https://libgit2.org) >= 1.0.0
+* [libgit2](https://libgit2.org) >= 1.2.0
+* [zlib](https://zlib.net)
 
 ## Building
 
@@ -35,6 +36,13 @@
 zig build test # all
 zig build test:unit
 zig build test:integration # e2e.sh and safety.sh
+```
+
+Compare speed with a bare git repository, on any repositories you like. `--growth` checks that small pushes and fetches don't slow down as history grows, and `--before` compares with an earlier `--json`:
+
+```shell
+zig build -Doptimize=ReleaseSafe
+python3 src/bench.py zig-out/bin/git-remote-sqlite --repo . --growth --json after.json
 ```
 
 Fuzz random git operations against a bare git repository (needs Python 3):

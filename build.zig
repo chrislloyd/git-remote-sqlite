@@ -67,6 +67,7 @@ fn build_git_remote_sqlite(b: *std.Build, steps: struct {
     // Add system library linkage
     exe.linkSystemLibrary("sqlite3");
     exe.linkSystemLibrary("git2");
+    exe.linkSystemLibrary("z");
     exe.linkLibC();
 
     // This declares intent for the executable to be installed into the
@@ -116,6 +117,7 @@ fn build_test(b: *std.Build, steps: struct {
     });
     unit.linkSystemLibrary("sqlite3");
     unit.linkSystemLibrary("git2");
+    unit.linkSystemLibrary("z");
     unit.linkLibC();
 
     const run_unit = b.addRunArtifact(unit);
@@ -166,6 +168,7 @@ fn build_release(b: *std.Build, release_step: *std.Build.Step, options: struct {
     });
     release_exe.linkSystemLibrary("sqlite3");
     release_exe.linkSystemLibrary("git2");
+    release_exe.linkSystemLibrary("z");
     release_exe.linkLibC();
 
     // Install to zig-out/bin/{target}/git-remote-sqlite

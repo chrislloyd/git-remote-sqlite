@@ -359,10 +359,7 @@ test "ProtocolHandler dispatch fetch" {
     defer handler.deinit();
 
     var mock_remote = MockRemote{};
-    const fetch_cmd = protocol.Command.Fetch{
-        .sha1 = "abc123",
-        .name = "refs/heads/main",
-    };
+    const fetch_cmd = protocol.Command.Fetch{ .shas = &.{"abc123"} };
     const response = try handler.dispatch(&mock_remote, .{ .fetch = fetch_cmd });
 
     try testing.expect(response == .fetch);
