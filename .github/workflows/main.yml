@@ -100,7 +100,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           docker run --rm -v "$PWD:/repo" alpine:latest sh -c 'apk add -q git && sh /repo/src/smoke.sh /repo/bin'
-          docker run --rm -v "$PWD:/repo" debian:bullseye-slim sh -c 'apt-get update -qq && apt-get install -qq --no-install-recommends git >/dev/null && sh /repo/src/smoke.sh /repo/bin'
+          docker run --rm -v "$PWD:/repo" ubuntu:20.04 sh -c 'apt-get update -qq && apt-get install -qq --no-install-recommends git >/dev/null && sh /repo/src/smoke.sh /repo/bin'
 
       - run: sh src/smoke.sh bin
 
@@ -110,11 +110,13 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y sqlite3
 
-      - run: bash src/e2e.sh bin/git-remote-sqlite
+      - run: bash src/e2e.sh "$PWD/bin/git-remote-sqlite"
 
       - run: bash src/safety.sh bin/git-remote-sqlite
 
       - run: python3 src/fuzz.py bin/git-remote-sqlite --seconds 50
+
+      - run: python3 src/bench.py bin/git-remote-sqlite --growth --heavy 1 --light 3
 
   release:
     if: github.ref_type == 'tag'
