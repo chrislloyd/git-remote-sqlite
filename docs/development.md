@@ -34,5 +34,13 @@
 ```shell
 zig build test # all
 zig build test:unit
-zig build test:e2e
+zig build test:integration # e2e.sh and safety.sh
 ```
+
+Fuzz random git operations against a bare git repository (needs Python 3):
+
+```shell
+python3 src/fuzz.py zig-out/bin/git-remote-sqlite --seconds 50
+```
+
+A failure prints the seed that replays it. Any difference from git is a bug here unless `fuzz.py` says why it's expected.

@@ -243,8 +243,9 @@ pub const ResultSet = struct {
     }
 
     pub fn columnBlob(self: *ResultSet, index: u32) ?[]const u8 {
-        const ptr = c.sqlite3_column_blob(self.stmt, @intCast(index));
-        if (ptr == null) return null;
+        if (c.sqlite3_column_type(self.stmt, @intCast(index)) == c.SQLITE_NULL) return null;
+        // SQLite returns a null pointer for a zero-length blob
+        const ptr = c.sqlite3_column_blob(self.stmt, @intCast(index)) orelse return "";
 
         const len = c.sqlite3_column_bytes(self.stmt, @intCast(index));
         return @as([*c]const u8, @ptrCast(ptr))[0..@intCast(len)];
@@ -623,6 +624,15 @@ pub const RefDatabase = struct {
         return refs.toOwnedSlice() catch return DatabaseError.ReadFailed;
     }
 
+    /// Find a ref that can't exist beside `name`, like refs/heads/a and refs/heads/a/b
+    pub fn findConflict(self: *Self, allocator: std.mem.Allocator, name: []const u8) DatabaseError!?[]const u8 {
+        return self.db.oneText(allocator,
+            \\SELECT name FROM git_refs
+            \\WHERE substr(name, 1, length(?1) + 1) = ?1 || '/'
+            \\   OR substr(?1, 1, length(name) + 1) = name || '/'
+        , &[_][]const u8{name}) catch return DatabaseError.ReadFailed;
+    }
+
     /// Delete a reference
     pub fn deleteRef(self: *Self, name: []const u8) DatabaseError!void {
         self.db.execParams("DELETE FROM git_refs WHERE name = ?", &[_][]const u8{name}) catch return DatabaseError.WriteFailed;
@@ -715,6 +725,21 @@ test "ObjectDatabase store and get" {
     try testing.expect(result != null);
     try testing.expect(result.?.object_type == object_type);
     try testing.expectEqualStrings(data, result.?.data);
+}
+
+test "ObjectDatabase stores empty objects" {
+    const allocator = testing.allocator;
+    var db = try Database.open(allocator, ":memory:");
+    defer db.close();
+
+    var object_db = try ObjectDatabase.init(&db);
+
+    const sha = "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391";
+    try object_db.writeObject(sha, ObjectType.blob, "");
+
+    const result = (try object_db.readObject(allocator, sha)).?;
+    defer result.deinit(allocator);
+    try testing.expectEqualStrings("", result.data);
 }
 
 test "ObjectDatabase exists" {

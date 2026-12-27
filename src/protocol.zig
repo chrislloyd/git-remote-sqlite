@@ -48,13 +48,17 @@ pub const Command = union(enum) {
         }
     };
 
+    /// A batch of refspecs, answered with one status list
     pub const Push = struct {
-        refspec: []const u8,
+        refspecs: []const []const u8,
 
         pub fn format(self: Push, comptime fmt: []const u8, options: std.fmt.FormatOptions, writer: anytype) !void {
             _ = fmt;
             _ = options;
-            try writer.print("push {s}", .{self.refspec});
+            for (self.refspecs, 0..) |refspec, i| {
+                if (i > 0) try writer.writeAll("\n");
+                try writer.print("push {s}", .{refspec});
+            }
         }
     };
 
@@ -383,8 +387,34 @@ pub fn readCommand(allocator: Allocator, reader: std.io.AnyReader) !?Command {
         const trimmed = std.mem.trim(u8, some_line, &std.ascii.whitespace);
         if (trimmed.len == 0) continue; // Skip empty lines
 
-        return try parseCommand(allocator, trimmed);
+        const command = try parseCommand(allocator, trimmed) orelse return null;
+        return switch (command) {
+            .fetch, .push => try readBatch(allocator, reader, command),
+            else => command,
+        };
     }
+}
+
+/// `fetch` and `push` come in batches ended by a blank line, and get one response per batch.
+fn readBatch(allocator: Allocator, reader: std.io.AnyReader, first: Command) !Command {
+    var buffer: [4096]u8 = undefined;
+    var refspecs = std.ArrayList([]const u8).init(allocator);
+    if (first == .push) try refspecs.appendSlice(first.push.refspecs);
+
+    while (try reader.readUntilDelimiterOrEof(buffer[0..], '\n')) |line| {
+        const trimmed = std.mem.trim(u8, line, &std.ascii.whitespace);
+        if (trimmed.len == 0) break;
+
+        const command = try parseCommand(allocator, trimmed) orelse break;
+        if (std.meta.activeTag(command) != std.meta.activeTag(first)) return ProtocolError.InvalidCommand;
+        // Fetching transfers every object, so the first `fetch` covers the whole batch
+        if (command == .push) try refspecs.appendSlice(command.push.refspecs);
+    }
+
+    return switch (first) {
+        .push => .{ .push = .{ .refspecs = try refspecs.toOwnedSlice() } },
+        else => first,
+    };
 }
 
 fn parseCommand(allocator: Allocator, line: []const u8) !?Command {
@@ -413,21 +443,24 @@ fn parseCommand(allocator: Allocator, line: []const u8) !?Command {
             .name = try allocator.dupe(u8, name),
         } };
     } else if (std.mem.eql(u8, cmd, "push")) {
-        const refspec = tokens.next() orelse return ProtocolError.InvalidCommand;
+        // The rest of the line, since revisions like `:/fix typo` can contain spaces
+        const refspec = tokens.rest();
+        if (refspec.len == 0) return ProtocolError.InvalidCommand;
         assert(refspec.len > 0);
 
-        return .{ .push = .{
-            .refspec = try allocator.dupe(u8, refspec),
-        } };
+        const refspecs = try allocator.alloc([]const u8, 1);
+        refspecs[0] = try allocator.dupe(u8, refspec);
+        return .{ .push = .{ .refspecs = refspecs } };
     } else if (std.mem.eql(u8, cmd, "option")) {
         const name = tokens.next() orelse return ProtocolError.InvalidCommand;
-        const value = tokens.next() orelse return ProtocolError.InvalidCommand;
+        const value = tokens.rest();
+        if (value.len == 0) return ProtocolError.InvalidCommand;
         assert(name.len > 0);
         assert(value.len > 0);
 
         return .{ .option = .{
             .name = try allocator.dupe(u8, name),
-            .value = try allocator.dupe(u8, value),
+            .value = try unquote(allocator, value),
         } };
     } else if (std.mem.eql(u8, cmd, "import")) {
         const name = tokens.next() orelse return ProtocolError.InvalidCommand;
@@ -462,6 +495,36 @@ fn parseCommand(allocator: Allocator, line: []const u8) !?Command {
 
     // Unrecognized command (expected for unsupported protocol features)
     return ProtocolError.InvalidCommand;
+}
+
+/// Undo git's C-style quoting, used for option values with non-ASCII or special characters
+fn unquote(allocator: Allocator, value: []const u8) ![]const u8 {
+    if (value.len < 2 or value[0] != '"' or value[value.len - 1] != '"') return allocator.dupe(u8, value);
+
+    const quoted = value[1 .. value.len - 1];
+    var result = try std.ArrayList(u8).initCapacity(allocator, quoted.len);
+    errdefer result.deinit();
+    var i: usize = 0;
+    while (i < quoted.len) : (i += 1) {
+        if (quoted[i] != '\\') {
+            result.appendAssumeCapacity(quoted[i]);
+            continue;
+        }
+        i += 1;
+        if (i >= quoted.len) return ProtocolError.InvalidCommand;
+        switch (quoted[i]) {
+            '"', '\\' => |char| result.appendAssumeCapacity(char),
+            '0'...'3' => {
+                if (i + 3 > quoted.len) return ProtocolError.InvalidCommand;
+                const byte = std.fmt.parseInt(u8, quoted[i..][0..3], 8) catch return ProtocolError.InvalidCommand;
+                result.appendAssumeCapacity(byte);
+                i += 2;
+            },
+            // The rest are control characters, which no value we use can contain
+            else => return ProtocolError.InvalidCommand,
+        }
+    }
+    return result.toOwnedSlice();
 }
 
 // ---
@@ -510,6 +573,36 @@ test "readCommand parses git protocol commands" {
     const cmd3 = try readCommand(allocator, input_data.reader());
     try testing.expectEqualStrings("abc123", cmd3.?.fetch.sha1);
     try testing.expectEqualStrings("refs/heads/main", cmd3.?.fetch.name);
+}
+
+test "readCommand reads a push batch as one command" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+
+    var input_data = TestReader.init("push a:refs/heads/a\npush :refs/heads/b\n\nlist\n");
+
+    const push = (try readCommand(allocator, input_data.reader())).?.push;
+    try testing.expectEqual(@as(usize, 2), push.refspecs.len);
+    try testing.expectEqualStrings("a:refs/heads/a", push.refspecs[0]);
+    try testing.expectEqualStrings(":refs/heads/b", push.refspecs[1]);
+
+    const list = try readCommand(allocator, input_data.reader());
+    try testing.expectEqual(@as(?Command.List, null), list.?.list);
+}
+
+test "option values are unquoted" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+
+    const quoted = try parseCommand(allocator, "option cas \"refs/heads/\\303\\251\\\":abc\"");
+    try testing.expectEqualStrings("refs/heads/é\":abc", quoted.?.option.value);
+
+    const plain = try parseCommand(allocator, "option cas refs/heads/main:abc");
+    try testing.expectEqualStrings("refs/heads/main:abc", plain.?.option.value);
+
+    try testing.expectError(ProtocolError.InvalidCommand, parseCommand(allocator, "option cas \"\\30\""));
 }
 
 test "readCommand handles EOF" {

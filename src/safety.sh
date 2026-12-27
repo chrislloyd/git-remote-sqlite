@@ -1,0 +1,206 @@
+#!/bin/bash
+# Data safety tests for git-remote-sqlite.
+# Each test runs in its own directory. Every one covers a way a push could lose
+# or refuse data. Where git has a matching behavior, a bare repo is the reference.
+
+set -euo pipefail
+
+[ $# -gt 0 ] && export PATH="$(cd "$(dirname "$1")" && pwd):$PATH"
+
+TEST_DIR=$(mktemp -d)
+trap 'rm -rf "$TEST_DIR"' EXIT
+
+export GIT_CONFIG_GLOBAL="$TEST_DIR/gitconfig" GIT_CONFIG_NOSYSTEM=1
+git config --global user.name "Test User"
+git config --global user.email "test@example.com"
+git config --global init.defaultBranch main
+git config --global commit.gpgsign false
+git config --global tag.gpgsign false
+git config --global protocol.file.allow always
+
+die() { echo "  $1"; exit 1; }
+ref() { git ls-remote "$1" "$2" | cut -f1; }
+
+# commit <file> <content>
+commit() { echo "$2" >"$1"; git add "$1"; git commit -qm "$1 $2"; }
+
+# Two clones of the same database, where `mine` has pushed since `theirs` cloned.
+# Leaves us in `theirs`, with its own unpushed commit.
+diverge() {
+  git init -q mine; cd mine; commit a 1; git push -q "$URL" main
+  git clone -q -b main "$URL" ../theirs
+  commit mine 1; git push -q "$URL" main; MINE=$(git rev-parse HEAD)
+  cd ../theirs; commit theirs 1
+}
+
+# Clone and check every object is present and intact.
+assert_clones() {
+  git clone -q --mirror "$URL" "$PWD/../roundtrip.git" || die "clone failed"
+  git -C ../roundtrip.git fsck --full --strict >/dev/null 2>&1 || die "clone is incomplete"
+  diff <(git show-ref | grep -v refs/remotes) <(git -C ../roundtrip.git show-ref) || die "refs differ"
+}
+
+# --
+
+test_stale_push_is_rejected() {
+  diverge
+  if git push "$URL" main 2>err; then die "stale push was accepted"; fi
+  grep -q "fetch first" err || die "expected 'fetch first': $(cat err)"
+  [ "$(ref "$URL" refs/heads/main)" = "$MINE" ] || die "stale push replaced main"
+}
+
+test_non_fast_forward_is_rejected() {
+  diverge
+  git fetch -q
+  if git push "$URL" main 2>err; then die "non-fast-forward was accepted"; fi
+  [ "$(ref "$URL" refs/heads/main)" = "$MINE" ] || die "main was replaced"
+  git push -q -f "$URL" main
+  [ "$(ref "$URL" refs/heads/main)" = "$(git rev-parse HEAD)" ] || die "force push had no effect"
+}
+
+# git compares refs before it talks to us, so talk to the helper directly to land
+# between its check and its push.
+test_lease_is_checked_at_write_time() {
+  diverge
+  stale=$(git rev-parse HEAD~1)
+  printf 'option cas refs/heads/main:%s\npush refs/heads/main:refs/heads/main\n\n' "$stale" |
+    GIT_DIR=.git git-remote-sqlite origin "$URL" >out
+  grep -q "error refs/heads/main stale info" out || die "stale lease was accepted: $(cat out)"
+  [ "$(ref "$URL" refs/heads/main)" = "$MINE" ] || die "stale lease replaced main"
+  git fetch -q
+  git push -q --force-with-lease origin main || die "valid lease was rejected"
+  git push -q origin main:refs/heads/é; git fetch -q
+  git push -q --force-with-lease origin main~1:refs/heads/é || die "valid lease on é was rejected"
+}
+
+test_every_rejection_is_reported() {
+  diverge
+  git branch new
+  if git push "$URL" main new 2>err; then die "push reported success"; fi
+  grep -q "rejected.*main" err || die "main's rejection wasn't reported: $(cat err)"
+  [ "$(ref "$URL" refs/heads/main)" = "$MINE" ] || die "main was replaced"
+  [ -n "$(ref "$URL" refs/heads/new)" ] || die "new wasn't pushed"
+}
+
+test_atomic_push_is_all_or_nothing() {
+  diverge
+  git branch new
+  if git push --atomic "$URL" main new 2>err; then die "push reported success"; fi
+  [ -z "$(ref "$URL" refs/heads/new)" ] || die "new was pushed on its own"
+  # `new` sorts after `main`, so check a rejection that comes last too
+  git branch early
+  if git push --atomic "$URL" early main 2>err; then die "push reported success"; fi
+  [ -z "$(ref "$URL" refs/heads/early)" ] || die "early was pushed on its own"
+}
+
+test_dry_run_writes_nothing() {
+  git init -q r; cd r; commit a 1; git push -q "$URL" main; was=$(git rev-parse HEAD)
+  commit a 2
+  git push -q --dry-run "$URL" main
+  [ "$(ref "$URL" refs/heads/main)" = "$was" ] || die "dry run moved main"
+}
+
+test_existing_tag_is_not_moved() {
+  git init -q r; cd r; commit a 1; git tag v1; git push -q "$URL" main v1; was=$(git rev-parse v1)
+  commit a 2; git tag -f v1 >/dev/null
+  if git push "$URL" v1 2>err; then die "tag was moved without force"; fi
+  [ "$(ref "$URL" refs/tags/v1)" = "$was" ] || die "tag was moved"
+  git push -q -f "$URL" v1
+  [ "$(ref "$URL" refs/tags/v1)" = "$(git rev-parse v1)" ] || die "force push had no effect"
+}
+
+test_empty_objects_round_trip() {
+  git init -q r; cd r
+  git commit -q --allow-empty -m "empty tree"
+  touch .gitkeep; git add .; git commit -qm "empty blob"
+  git push -q "$URL" main
+  assert_clones
+}
+
+test_annotated_tags_round_trip() {
+  git init -q r; cd r; commit a 1
+  git tag -a v1 -m v1
+  git tag -a nested -m nested v1
+  git tag -a tree -m tree 'HEAD^{tree}'
+  git tag -a blob -m blob HEAD:a
+  git push -q "$URL" main --tags
+  assert_clones
+}
+
+test_submodules_round_trip() {
+  git init -q sub; (cd sub; commit z 1)
+  git init -q r; cd r; commit a 1
+  git submodule --quiet add "$PWD/../sub" sub; git commit -qm submodule
+  git push -q "$URL" main || die "push failed"
+  assert_clones
+}
+
+test_delete() {
+  git init -q r; cd r; commit a 1; git tag v1; git branch gone
+  git push -q "$URL" main gone v1
+  git push -q "$URL" :gone || die "deleting a branch failed"
+  git push -q --delete "$URL" v1 || die "deleting a tag failed"
+  [ "$(git ls-remote "$URL" 'refs/*' | cut -f2)" = refs/heads/main ] || die "wrong refs left"
+  git branch -D gone >/dev/null; git tag -d v1 >/dev/null
+  assert_clones
+}
+
+test_conflicting_ref_names_are_rejected() {
+  git init -q r; cd r; commit a 1
+  git push -q "$URL" main
+  if git push "$URL" main:refs/heads/main/sub 2>err; then die "main/sub was accepted beside main"; fi
+  assert_clones
+}
+
+test_incomplete_history_is_rejected() {
+  git init -q r; cd r; commit a 1; commit a 2; commit a 3
+  git clone -q --depth 1 "file://$PWD" ../shallow; cd ../shallow
+  if git push "$URL" main 2>err; then die "shallow history was accepted"; fi
+  [ -z "$(ref "$URL" refs/heads/main)" ] || die "main points at incomplete history"
+  # Fine once the database has the rest
+  git -C ../r push -q "$URL" main
+  commit a 4; git push -q "$URL" main || die "complete push from a shallow clone failed"
+  cd ../r; git pull -q "$URL" main
+  assert_clones
+}
+
+test_missing_objects_are_reported() {
+  git init -q r; cd r; commit a 1; commit b 1
+  rm -f ".git/objects/$(git rev-parse HEAD:a | sed 's|^..|&/|')"
+  if git push "$URL" main 2>err; then die "push with a missing object was accepted"; fi
+  [ -z "$(ref "$URL" refs/heads/main)" ] || die "main points at missing objects"
+}
+
+test_push_by_revision() {
+  git init -q r; cd r; commit a 1; commit a 2
+  # git exits 0 when the helper's answer makes no sense, so check the ref too
+  git push -q "$URL" HEAD~1:refs/heads/main || die "HEAD~1 failed"
+  [ "$(ref "$URL" refs/heads/main)" = "$(git rev-parse HEAD~1)" ] || die "HEAD~1 wasn't pushed"
+  git push -q "$URL" ':/a 1:refs/heads/search' || die "search failed"
+  [ "$(ref "$URL" refs/heads/search)" = "$(git rev-parse HEAD~1)" ] || die "search wasn't pushed"
+  git branch search HEAD~1
+  git push -q "$URL" "$(git rev-parse HEAD):refs/heads/main" || die "raw sha failed"
+  assert_clones
+}
+
+# --
+
+failed=0
+tests=$(declare -F | awk '$3 ~ /^test_/ {print $3}')
+pids=()
+for t in $tests; do
+  mkdir "$TEST_DIR/$t"
+  # Not run inside an `if`, which would turn off `set -e` for the whole test
+  (cd "$TEST_DIR/$t"; URL="sqlite://$PWD/repo.db"; trap - EXIT; "$t") >"$TEST_DIR/$t.log" 2>&1 &
+  pids+=($!)
+done
+i=0
+for t in $tests; do
+  pid=${pids[$i]}; i=$((i + 1)) # macOS has bash 3, without associative arrays
+  if wait "$pid"; then
+    echo "✓ $t"
+  else
+    echo "✗ $t"; tail -8 "$TEST_DIR/$t.log" | cut -c1-200; failed=$((failed + 1))
+  fi
+done
+[ "$failed" = 0 ] || { echo "$failed failed"; exit 1; }

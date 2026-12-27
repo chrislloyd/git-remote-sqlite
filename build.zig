@@ -126,9 +126,14 @@ fn build_test(b: *std.Build, steps: struct {
     integration_cmd.step.dependOn(b.getInstallStep()); // Ensure binary is built first
     steps.test_integration.dependOn(&integration_cmd.step);
 
+    // Safety tests - ways a push could lose or refuse data
+    const safety_cmd = b.addSystemCommand(&[_][]const u8{ "bash", "src/safety.sh", b.getInstallPath(.bin, "git-remote-sqlite") });
+    safety_cmd.step.dependOn(b.getInstallStep());
+    steps.test_integration.dependOn(&safety_cmd.step);
+
     // Main test step runs both unit and integration tests
     steps.@"test".dependOn(&run_unit.step);
-    steps.@"test".dependOn(&integration_cmd.step);
+    steps.@"test".dependOn(steps.test_integration);
 }
 
 fn build_release(b: *std.Build, release_step: *std.Build.Step, options: struct {

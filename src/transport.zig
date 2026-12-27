@@ -145,16 +145,28 @@ pub const ProtocolHandler = struct {
             .list => |for_push| .{ .list = try remote.list(allocator, for_push) },
             .fetch => |fetch_cmd| .{ .fetch = try remote.fetch(allocator, fetch_cmd) },
             .push => |push_cmd| .{ .push = try remote.push(allocator, push_cmd) },
-            .option => |opt| .{ .option = try self.option(opt) },
+            .option => |opt| .{ .option = try self.option(remote, opt) },
             .import, .@"export", .connect, .stateless_connect, .get => {
                 return self.fatalError("Command '{}' not implemented\n", .{cmd});
             },
         };
     }
 
-    pub fn option(self: *ProtocolHandler, opt: protocol.Command.Option) !protocol.Response.Option {
+    pub fn option(self: *ProtocolHandler, remote: anytype, opt: protocol.Command.Option) !protocol.Response.Option {
         _ = self;
-        if (std.mem.eql(u8, opt.name, "verbosity")) {
+        if (std.mem.eql(u8, opt.name, "atomic")) {
+            remote.push_options.atomic = std.mem.eql(u8, opt.value, "true");
+            return .ok;
+        } else if (std.mem.eql(u8, opt.name, "cas")) {
+            try remote.expectRef(opt.value);
+            return .ok;
+        } else if (std.mem.eql(u8, opt.name, "dry-run")) {
+            remote.push_options.dry_run = std.mem.eql(u8, opt.value, "true");
+            return .ok;
+        } else if (std.mem.eql(u8, opt.name, "force")) {
+            remote.push_options.force = std.mem.eql(u8, opt.value, "true");
+            return .ok;
+        } else if (std.mem.eql(u8, opt.name, "verbosity")) {
             return .ok;
         } else if (std.mem.eql(u8, opt.name, "progress")) {
             return .unsupported;
@@ -383,6 +395,10 @@ test "ProtocolHandler handles options" {
     const depth_result = try handler.dispatch(&mock_remote, .{ .option = .{ .name = "depth", .value = "1" } });
     try testing.expect(depth_result.option == .unsupported);
 
+    const dry_run_result = try handler.dispatch(&mock_remote, .{ .option = .{ .name = "dry-run", .value = "true" } });
+    try testing.expect(dry_run_result.option == .ok);
+    try testing.expect(mock_remote.push_options.dry_run);
+
     const unknown_result = try handler.dispatch(&mock_remote, .{ .option = .{ .name = "unknown", .value = "value" } });
     try testing.expect(unknown_result.option == .ok);
 }
@@ -509,6 +525,10 @@ const TestReader = struct {
 
 // Simple mock remote for testing
 const MockRemote = struct {
+    push_options: @import("remote.zig").PushOptions = .{},
+
+    fn expectRef(_: *MockRemote, _: []const u8) !void {}
+
     fn capabilities(_: *MockRemote, _: std.mem.Allocator) !protocol.Response.Capabilities {
         return .{
             .import = true,
@@ -531,7 +551,7 @@ const MockRemote = struct {
     }
 
     fn push(_: *MockRemote, allocator: std.mem.Allocator, push_cmd: protocol.Command.Push) !protocol.Response.Push {
-        const ref_name = try allocator.dupe(u8, push_cmd.refspec);
+        const ref_name = try allocator.dupe(u8, push_cmd.refspecs[0]);
         const results = try allocator.alloc(protocol.Response.Push.PushResult, 1);
         results[0] = .{ .ok = ref_name };
         return .{ .results = results };

@@ -7,6 +7,13 @@ const cmd = @import("cmd.zig");
 
 // ---
 
+/// Set by `option` commands before a push
+pub const PushOptions = struct {
+    atomic: bool = false,
+    dry_run: bool = false,
+    force: bool = false,
+};
+
 pub const Remote = struct {
     pub const Error = error{
         DatabaseError,
@@ -19,6 +26,9 @@ pub const Remote = struct {
     refs: sqlite.RefDatabase,
     allocator: std.mem.Allocator,
     repo: *git.Repository,
+    push_options: PushOptions = .{},
+    /// SHAs that --force-with-lease expects refs to have
+    expected_refs: std.StringHashMapUnmanaged([]const u8) = .empty,
 
     /// Create new SQLite remote instance
     pub fn init(allocator: std.mem.Allocator, db: *sqlite.Database, repo: *git.Repository) Error!Remote {
@@ -36,6 +46,11 @@ pub const Remote = struct {
         remote.refs = sqlite.RefDatabase.init(remote.db) catch return Error.DatabaseError;
 
         return remote;
+    }
+
+    pub fn deinit(self: *Remote) void {
+        self.clearExpectedRefs();
+        self.expected_refs.deinit(self.allocator);
     }
 
     pub fn capabilities(_: *Remote, _: std.mem.Allocator) !protocol.Response.Capabilities {
@@ -131,17 +146,15 @@ pub const Remote = struct {
             }
 
             for (shas) |sha| {
-                if (self.objects.readObject(allocator, sha) catch null) |object_data| {
-                    defer object_data.deinit(allocator);
+                const object_data = (self.objects.readObject(allocator, sha) catch return Error.DatabaseError) orelse return Error.DatabaseError;
+                defer object_data.deinit(allocator);
 
-                    // Object writing and verification logic
-                    const written_sha = try object_writer.writeObject(object_data.object_type.toString(), object_data.data);
-                    defer repo.allocator.free(written_sha);
+                const written_sha = try object_writer.writeObject(object_data.object_type.toString(), object_data.data);
+                defer repo.allocator.free(written_sha);
 
-                    // Verify the SHA matches
-                    if (!std.mem.eql(u8, sha, written_sha)) {
-                        return Error.DatabaseError;
-                    }
+                // Verify the SHA matches
+                if (!std.mem.eql(u8, sha, written_sha)) {
+                    return Error.DatabaseError;
                 }
             }
         }
@@ -151,76 +164,164 @@ pub const Remote = struct {
         return .complete;
     }
 
+    /// Record a `<refname>:<sha>` lease for the next push
+    pub fn expectRef(self: *Remote, value: []const u8) !void {
+        const colon = std.mem.lastIndexOfScalar(u8, value, ':') orelse return Error.InvalidArgs;
+        const name = try self.allocator.dupe(u8, value[0..colon]);
+        errdefer self.allocator.free(name);
+        const sha = try self.allocator.dupe(u8, value[colon + 1 ..]);
+        errdefer self.allocator.free(sha);
+
+        if (try self.expected_refs.fetchPut(self.allocator, name, sha)) |old| {
+            // The map keeps the old key
+            self.allocator.free(name);
+            self.allocator.free(old.value);
+        }
+    }
+
+    fn clearExpectedRefs(self: *Remote) void {
+        var iterator = self.expected_refs.iterator();
+        while (iterator.next()) |entry| {
+            self.allocator.free(entry.key_ptr.*);
+            self.allocator.free(entry.value_ptr.*);
+        }
+        self.expected_refs.clearRetainingCapacity();
+    }
+
     pub fn push(self: *Remote, allocator: std.mem.Allocator, push_cmd: protocol.Command.Push) !protocol.Response.Push {
-        const refspec = push_cmd.refspec;
+        defer self.clearExpectedRefs();
+        const results = try allocator.alloc(protocol.Response.Push.PushResult, push_cmd.refspecs.len);
 
-        // Parse refspec to get destination for response
-        var parsed_refspec = git.Refspec.parse(allocator, refspec, false) catch |err| {
-            const error_message = switch (err) {
-                error.RefspecParseFailed => "Invalid refspec format",
-                else => "Failed to parse refspec",
-            };
-            return protocol.Response.Push{
-                .results = try allocator.dupe(protocol.Response.Push.PushResult, &[_]protocol.Response.Push.PushResult{
-                    .{ .@"error" = .{ .dst = try allocator.dupe(u8, refspec), .why = try allocator.dupe(u8, error_message) } },
-                }),
-            };
-        };
-        defer parsed_refspec.deinit();
+        // Shared by the batch, so refs with common history only walk it once
+        var objects = self.repo.walkObjects();
+        defer objects.deinit();
 
-        const src = parsed_refspec.getSource();
-        const dst = parsed_refspec.getDestination();
+        // Lock before reading refs, so nobody can move one between our check and our write
+        self.db.exec("BEGIN IMMEDIATE") catch return Error.DatabaseError;
+        errdefer self.db.exec("ROLLBACK") catch {};
 
-        // Only copy dst since it's returned in the response and must outlive the refspec
-        const dst_owned = try allocator.dupe(u8, dst);
-
-        // Use the injected repository for push operations
-        const repo = self.repo;
-
-        // Database transaction management
-        self.db.exec("BEGIN TRANSACTION") catch return Error.DatabaseError;
-        errdefer _ = self.db.exec("ROLLBACK") catch {};
-
-        // Resolve reference to get the commit SHA
-        const sha = repo.resolveRef(src) catch {
-            _ = self.db.exec("ROLLBACK") catch {};
-            return protocol.Response.Push{
-                .results = try allocator.dupe(protocol.Response.Push.PushResult, &[_]protocol.Response.Push.PushResult{
-                    .{ .@"error" = .{ .dst = dst_owned, .why = try allocator.dupe(u8, "Failed to resolve reference") } },
-                }),
-            };
-        };
-        defer repo.allocator.free(sha);
-
-        // Walk all objects reachable from the commit
-        var object_iter = try repo.walkObjects(sha);
-        defer object_iter.deinit();
-
-        // Store all reachable objects
-        while (object_iter.next() catch null) |obj_sha| {
-            defer repo.allocator.free(obj_sha);
-            try self.storeObject(allocator, repo, obj_sha);
+        var rejected = false;
+        for (push_cmd.refspecs, results) |refspec, *result| {
+            self.db.exec("SAVEPOINT ref") catch return Error.DatabaseError;
+            result.* = try self.pushRef(allocator, refspec, &objects);
+            if (result.* == .@"error") {
+                rejected = true;
+                // What this ref stored is undone, so later refs can't skip it
+                objects.deinit();
+                objects = self.repo.walkObjects();
+                self.db.exec("ROLLBACK TO ref") catch return Error.DatabaseError;
+            }
+            self.db.exec("RELEASE ref") catch return Error.DatabaseError;
         }
 
-        // Store ref in database
-        try self.refs.writeRef(dst_owned, sha, "branch");
-        self.db.exec("COMMIT") catch return Error.DatabaseError;
+        if (self.push_options.atomic and rejected) {
+            for (results) |*result| {
+                if (result.* == .ok) {
+                    result.* = .{ .@"error" = .{ .dst = result.ok, .why = "atomic push failed" } };
+                }
+            }
+        }
 
-        const results = try allocator.alloc(protocol.Response.Push.PushResult, 1);
-        results[0] = .{ .ok = dst_owned };
+        if (self.push_options.dry_run or (self.push_options.atomic and rejected)) {
+            self.db.exec("ROLLBACK") catch return Error.DatabaseError;
+        } else {
+            self.db.exec("COMMIT") catch return Error.DatabaseError;
+        }
+
         return .{ .results = results };
     }
 
-    fn storeObject(self: *Remote, allocator: std.mem.Allocator, repo: *git.Repository, sha: []const u8) Error!void {
-        _ = allocator; // TODO: May need for error message formatting in the future
+    /// Push one refspec. The caller undoes any writes if the result is an error.
+    fn pushRef(self: *Remote, allocator: std.mem.Allocator, refspec: []const u8, objects: *git.ObjectIterator) !protocol.Response.Push.PushResult {
+        const parsed = git.Refspec.parse(refspec) catch {
+            return .{ .@"error" = .{ .dst = refspec, .why = "Invalid refspec format" } };
+        };
+        const src = parsed.src;
+        const dst = parsed.dst;
+        const force = parsed.force or self.push_options.force;
 
+        const old_sha = self.refs.readRef(allocator, dst) catch return Error.DatabaseError;
+
+        // Like git, --force wins over --force-with-lease
+        if (!force and !self.leaseHolds(dst, old_sha)) {
+            return .{ .@"error" = .{ .dst = dst, .why = "stale info" } };
+        }
+
+        if (src.len == 0) {
+            self.refs.deleteRef(dst) catch return Error.DatabaseError;
+            return .{ .ok = dst };
+        }
+
+        const sha = self.repo.resolveRef(src) catch {
+            return .{ .@"error" = .{ .dst = dst, .why = "Failed to resolve reference" } };
+        };
+        defer self.repo.allocator.free(sha);
+
+        if (try self.rejectReason(allocator, dst, old_sha, sha, force)) |why| {
+            return .{ .@"error" = .{ .dst = dst, .why = why } };
+        }
+
+        self.storeReachable(sha, objects) catch |err| {
+            return .{ .@"error" = .{ .dst = dst, .why = switch (err) {
+                error.IncompleteHistory => "incomplete history, as in a shallow clone",
+                error.ObjectLookupFailed => "missing necessary objects",
+                else => @errorName(err),
+            } } };
+        };
+
+        self.refs.writeRef(dst, sha, refType(dst)) catch return Error.DatabaseError;
+        return .{ .ok = dst };
+    }
+
+    fn leaseHolds(self: *Remote, dst: []const u8, old_sha: ?[]const u8) bool {
+        const expected = self.expected_refs.get(dst) orelse return true;
+        // An all-zero SHA means the ref shouldn't exist
+        const actual = old_sha orelse "0" ** sqlite.SHA_LENGTH;
+        return std.mem.eql(u8, expected, actual);
+    }
+
+    /// Apply git's rules for replacing a ref. Git only enforces some of these itself, and it
+    /// checks against a ref list that may be out of date by now. The reasons are ones git
+    /// recognizes, so it shows its usual advice.
+    fn rejectReason(self: *Remote, allocator: std.mem.Allocator, dst: []const u8, old_sha: ?[]const u8, sha: []const u8, force: bool) !?[]const u8 {
+        const old = old_sha orelse {
+            const conflict = self.refs.findConflict(allocator, dst) catch return Error.DatabaseError;
+            const other = conflict orelse return null;
+            return try std.fmt.allocPrint(allocator, "conflicts with {s}", .{other});
+        };
+
+        if (std.mem.eql(u8, old, sha)) return null;
+        if (force or self.expected_refs.contains(dst)) return null;
+        if (std.mem.startsWith(u8, dst, "refs/tags/")) return "already exists";
+        if (!try self.repo.hasObject(old)) return "fetch first";
+        if (!try self.repo.isCommit(old) or !try self.repo.isCommit(sha)) return "needs force";
+        if (!try self.repo.isDescendantOf(sha, old)) return "non-fast forward";
+        return null;
+    }
+
+    fn storeReachable(self: *Remote, sha: []const u8, objects: *git.ObjectIterator) (Error || error{IncompleteHistory})!void {
+        try objects.start(sha);
+        while (try objects.next()) |object_sha| {
+            try self.storeObject(&object_sha);
+        }
+
+        // Fine to lack a parent here if the database already has it
+        for (objects.missing_parents.items) |parent| {
+            var parent_sha: [41]u8 = undefined;
+            parent.toString(&parent_sha);
+            const exists = self.objects.hasObject(parent_sha[0..40]) catch return Error.DatabaseError;
+            if (!exists) return error.IncompleteHistory;
+        }
+    }
+
+    fn storeObject(self: *Remote, sha: []const u8) Error!void {
         // Check if object already exists to avoid redundant work
-        if (self.objects.hasObject(sha) catch false) {
+        if (self.objects.hasObject(sha) catch return Error.DatabaseError) {
             return; // Object already stored
         }
 
         // Get object data from repository
-        var object_data = try repo.getObjectData(sha);
+        var object_data = try self.repo.getObjectData(sha);
         defer object_data.deinit();
 
         // Store in database
@@ -230,6 +331,12 @@ pub const Remote = struct {
         self.objects.writeObject(sha, parsed_type, object_data.data) catch return Error.DatabaseError;
     }
 };
+
+fn refType(name: []const u8) []const u8 {
+    if (std.mem.startsWith(u8, name, "refs/tags/")) return "tag";
+    if (std.mem.startsWith(u8, name, "refs/remotes/")) return "remote";
+    return "branch";
+}
 
 // ---
 
@@ -259,6 +366,7 @@ pub fn run(allocator: std.mem.Allocator, process: cmd.Process) !void {
     var repo = try git.Repository.open(allocator, git_dir);
     defer repo.deinit();
     var remote = try Remote.init(allocator, &db, &repo);
+    defer remote.deinit();
 
     var protocol_handler = transport.ProtocolHandler.init(allocator, process.stdin, process.stdout, process.stderr);
     defer protocol_handler.deinit();
@@ -309,34 +417,6 @@ test "capabilities" {
     try testing.expect(caps.refspec == null);
 }
 
-test "libgit2 refspec parsing - with colon separator" {
-    const allocator = testing.allocator;
-    var refspec = try git.Refspec.parse(allocator, "refs/heads/main:refs/heads/main", false);
-    defer refspec.deinit();
-
-    try testing.expectEqualStrings("refs/heads/main", refspec.getSource());
-    try testing.expectEqualStrings("refs/heads/main", refspec.getDestination());
-}
-
-test "libgit2 refspec parsing - without colon separator" {
-    const allocator = testing.allocator;
-    var refspec = try git.Refspec.parse(allocator, "refs/heads/main", false);
-    defer refspec.deinit();
-
-    try testing.expectEqualStrings("refs/heads/main", refspec.getSource());
-    // For refspecs without colon, destination might be empty or same as source
-    // This test just verifies the parse succeeds
-}
-
-test "libgit2 refspec parsing - different src and dst" {
-    const allocator = testing.allocator;
-    var refspec = try git.Refspec.parse(allocator, "refs/heads/feature:refs/heads/main", false);
-    defer refspec.deinit();
-
-    try testing.expectEqualStrings("refs/heads/feature", refspec.getSource());
-    try testing.expectEqualStrings("refs/heads/main", refspec.getDestination());
-}
-
 test "push - invalid refspec" {
     const allocator = testing.allocator;
     var arena = std.heap.ArenaAllocator.init(allocator);
@@ -352,7 +432,7 @@ test "push - invalid refspec" {
     var remote = try Remote.init(allocator, &db, &repo);
 
     const push_cmd = protocol.Command.Push{
-        .refspec = "invalid::refspec",
+        .refspecs = &.{"invalid::refspec"},
     };
 
     const result = try remote.push(arena.allocator(), push_cmd);
@@ -382,7 +462,7 @@ test "push - valid refspec behavior" {
 
     // Test with valid refspec - ref resolution should fail
     const push_cmd = protocol.Command.Push{
-        .refspec = "refs/heads/nonexistent:refs/heads/main",
+        .refspecs = &.{"refs/heads/nonexistent:refs/heads/main"},
     };
 
     const result = try remote.push(arena.allocator(), push_cmd);
@@ -399,17 +479,6 @@ test "push - valid refspec behavior" {
             try testing.expect(std.mem.indexOf(u8, error_message, "Failed to resolve reference") != null);
         },
     }
-}
-
-test "push - refspec parsing components" {
-    const allocator = testing.allocator;
-
-    // Test that refspec parsing works for valid cases
-    var refspec = try git.Refspec.parse(allocator, "refs/heads/main:refs/heads/main", false);
-    defer refspec.deinit();
-
-    try testing.expectEqualStrings("refs/heads/main", refspec.getSource());
-    try testing.expectEqualStrings("refs/heads/main", refspec.getDestination());
 }
 
 test "push - database transaction handling" {
