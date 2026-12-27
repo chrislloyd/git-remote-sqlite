@@ -6,7 +6,7 @@
 |--|--|--|--|
 | `id` | INTEGER | PRIMARY KEY | What `base_id` refers to |
 | `sha` | TEXT | NOT NULL, UNIQUE, CHECK(length(sha) = 40 AND sha GLOB '[0-9a-f]*') | Object SHA hash |
-| `type` | TEXT | NOT NULL, CHECK(type IN ('blob', 'tree', 'commit', 'tag')) | Object type (blob, tree, commit, tag) |
+| `type` | TEXT | NOT NULL, CHECK(type = 'blob' OR type = 'tree' OR type = 'commit' OR type = 'tag') | Object type (blob, tree, commit, tag) |
 | `size` | INTEGER | NOT NULL | Size of the object, in bytes |
 | `base_id` | INTEGER | FOREIGN KEY REFERENCES git_objects(id) | If set, `data` is a delta to apply to this object |
 | `data_size` | INTEGER | NOT NULL | Size of `data` before compression |

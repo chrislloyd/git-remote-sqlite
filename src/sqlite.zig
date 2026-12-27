@@ -139,6 +139,7 @@ comptime {
 
 pub const ObjectType = git.ObjectType;
 
+// Not `type IN (...)`, which SQLite checks by making a temporary table for every insert
 pub const objects_schema =
     \\CREATE TABLE IF NOT EXISTS git_objects (
     \\    id INTEGER PRIMARY KEY,
@@ -146,7 +147,7 @@ pub const objects_schema =
     \\        length (sha) = 40
     \\        AND sha GLOB '[0-9a-f]*'
     \\    ),
-    \\    type TEXT NOT NULL CHECK (type IN ('blob', 'tree', 'commit', 'tag')),
+    \\    type TEXT NOT NULL CHECK (type = 'blob' OR type = 'tree' OR type = 'commit' OR type = 'tag'),
     \\    size INTEGER NOT NULL,
     \\    base_id INTEGER REFERENCES git_objects (id),
     \\    data_size INTEGER NOT NULL,
@@ -444,6 +445,7 @@ pub const ObjectDatabase = struct {
     db: *Database,
     // Prepared on first use, since these run once per object
     has_statement: ?Statement = null,
+    id_statement: ?Statement = null,
     read_statement: ?Statement = null,
     write_statement: ?Statement = null,
 
@@ -461,7 +463,7 @@ pub const ObjectDatabase = struct {
     }
 
     pub fn deinit(self: *Self) void {
-        for ([_]*?Statement{ &self.has_statement, &self.read_statement, &self.write_statement }) |statement| {
+        for ([_]*?Statement{ &self.has_statement, &self.id_statement, &self.read_statement, &self.write_statement }) |statement| {
             if (statement.*) |*existing| existing.finalize();
             statement.* = null;
         }
@@ -475,10 +477,12 @@ pub const ObjectDatabase = struct {
     /// Store an object, whose base has to be there already
     pub fn writeObject(self: *Self, oid: pack.Oid, object: pack.Packed) DatabaseError!void {
         stats.db_written += 1;
+        // A delta without its base is useless
+        const base_id = if (object.base) |base| try self.findId(base) orelse return DatabaseError.WriteFailed else null;
+
+        // Not with RETURNING, which makes and drops a temporary table every time
         const stmt = self.prepared(&self.write_statement,
-            \\INSERT INTO git_objects (sha, type, size, base_id, data_size, data)
-            \\VALUES (?1, ?2, ?3, (SELECT id FROM git_objects WHERE sha = ?4), ?5, ?6)
-            \\RETURNING base_id
+            \\INSERT INTO git_objects (sha, type, size, base_id, data_size, data) VALUES (?, ?, ?, ?, ?, ?)
         ) catch return DatabaseError.WriteFailed;
         defer stmt.reset();
 
@@ -486,16 +490,22 @@ pub const ObjectDatabase = struct {
         stmt.bindText(1, &sha);
         stmt.bindText(2, @tagName(object.object_type));
         stmt.bindInt(3, std.math.cast(i64, object.size) orelse return DatabaseError.WriteFailed);
-        const base_sha = std.fmt.bytesToHex(object.base orelse std.mem.zeroes(pack.Oid), .lower);
-        if (object.base != null) stmt.bindText(4, &base_sha);
+        if (base_id) |id| stmt.bindInt(4, id);
         stmt.bindInt(5, std.math.cast(i64, object.data_size) orelse return DatabaseError.WriteFailed);
         stmt.bindBlob(6, object.data);
 
         var results = stmt.execute();
-        if (!(results.next() catch return DatabaseError.WriteFailed)) return DatabaseError.WriteFailed;
-        // A delta without its base is useless
-        if (object.base != null and results.columnInt(0) == 0) return DatabaseError.WriteFailed;
         if (results.next() catch return DatabaseError.WriteFailed) return DatabaseError.WriteFailed;
+    }
+
+    fn findId(self: *Self, oid: pack.Oid) DatabaseError!?i64 {
+        const stmt = self.prepared(&self.id_statement, "SELECT id FROM git_objects WHERE sha = ?") catch return DatabaseError.WriteFailed;
+        defer stmt.reset();
+
+        const sha = std.fmt.bytesToHex(oid, .lower);
+        stmt.bindText(1, &sha);
+        var results = stmt.execute();
+        return if (results.next() catch return DatabaseError.WriteFailed) results.columnInt(0) else null;
     }
 
     /// Check if an object exists
