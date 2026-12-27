@@ -270,9 +270,6 @@ fn build_release(b: *std.Build, release_step: *std.Build.Step) void {
 }
 
 fn build_repo_database(b: *std.Build, repo_db_step: *std.Build.Step) void {
-    // Ensure the binary is built first
-    repo_db_step.dependOn(b.getInstallStep());
-    
     const db_filename = "git-remote-sqlite.db";
     const db_path = b.fmt("{s}/{s}", .{ b.install_path, db_filename });
     
@@ -324,6 +321,7 @@ fn build_repo_database(b: *std.Build, repo_db_step: *std.Build.Step) void {
     const write_script = b.addWriteFile(script_path, script);
     
     const create_db = b.addSystemCommand(&[_][]const u8{ "bash", script_path });
+    create_db.step.dependOn(b.getInstallStep()); // The script pushes with the program
     create_db.step.dependOn(&write_script.step);
     create_db.step.dependOn(&rm_cmd.step);
     
