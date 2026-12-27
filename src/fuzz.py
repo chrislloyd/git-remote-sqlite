@@ -75,6 +75,8 @@ class Differential:
             for name, url in (("sql", self.sql), ("bare", self.bare)):
                 git(c, "remote", "add", name, url)
                 git(c, "config", f"remote.{name}.tagOpt", "--no-tags")
+                # The two can have different default branches
+                git(c, "config", f"remote.{name}.followRemoteHEAD", "never")
         self.n = 0
 
     def rev(self, c, kinds="heads"):
