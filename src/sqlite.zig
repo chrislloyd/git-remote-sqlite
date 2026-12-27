@@ -2,6 +2,7 @@ const std = @import("std");
 const assert = std.debug.assert;
 const builtin = @import("builtin");
 const git = @import("git.zig");
+const pack = @import("pack.zig");
 const stats = &@import("stats.zig").stats;
 const c = @cImport({
     @cInclude("sqlite3.h");
@@ -10,7 +11,7 @@ const c = @cImport({
 comptime {
     const expected_sqlite_version = std.SemanticVersion{
         .major = 3,
-        .minor = 20,
+        .minor = 35,
         .patch = 0,
     };
     const expected_sqlite_version_number = expected_sqlite_version.major * 1000000 +
@@ -33,6 +34,8 @@ pub const DatabaseError = error{
     WriteFailed,
     InitializationFailed,
     SchemaError,
+    /// Made before objects were stored packed
+    OldDatabase,
 };
 
 pub const SQLiteError = error{
@@ -134,43 +137,22 @@ comptime {
     if (SHA_LENGTH != 40) @compileError("Invalid SHA length");
 }
 
-/// Git object types
-pub const ObjectType = enum {
-    blob,
-    tree,
-    commit,
-    tag,
-
-    /// Convert enum to string
-    pub fn toString(self: ObjectType) []const u8 {
-        return switch (self) {
-            .blob => "blob",
-            .tree => "tree",
-            .commit => "commit",
-            .tag => "tag",
-        };
-    }
-
-    /// Parse string to enum
-    pub fn fromString(str: []const u8) ?ObjectType {
-        if (std.mem.eql(u8, str, "blob")) return .blob;
-        if (std.mem.eql(u8, str, "tree")) return .tree;
-        if (std.mem.eql(u8, str, "commit")) return .commit;
-        if (std.mem.eql(u8, str, "tag")) return .tag;
-        return null;
-    }
-};
+pub const ObjectType = git.ObjectType;
 
 pub const objects_schema =
     \\CREATE TABLE IF NOT EXISTS git_objects (
-    \\    sha TEXT PRIMARY KEY CHECK (
+    \\    id INTEGER PRIMARY KEY,
+    \\    sha TEXT NOT NULL UNIQUE CHECK (
     \\        length (sha) = 40
     \\        AND sha GLOB '[0-9a-f]*'
     \\    ),
     \\    type TEXT NOT NULL CHECK (type IN ('blob', 'tree', 'commit', 'tag')),
+    \\    size INTEGER NOT NULL,
+    \\    base_id INTEGER REFERENCES git_objects (id),
+    \\    data_size INTEGER NOT NULL,
     \\    data BLOB NOT NULL
     \\);
-    \\CREATE INDEX IF NOT EXISTS idx_git_objects_type ON git_objects (type)
+    \\CREATE INDEX IF NOT EXISTS idx_git_objects_type ON git_objects (type, size)
 ;
 
 pub const refs_schema =
@@ -195,31 +177,11 @@ pub const config_schema =
     \\)
 ;
 
-pub const packs_schema =
-    \\CREATE TABLE IF NOT EXISTS git_packs (
-    \\    id INTEGER PRIMARY KEY,
-    \\    name TEXT NOT NULL UNIQUE,
-    \\    data BLOB NOT NULL,
-    \\    index_data BLOB NOT NULL
-    \\);
-    \\CREATE INDEX IF NOT EXISTS idx_git_packs_name ON git_packs (name);
-    \\CREATE TABLE IF NOT EXISTS git_pack_entries (
-    \\    pack_id INTEGER NOT NULL,
-    \\    sha TEXT NOT NULL,
-    \\    offset INTEGER NOT NULL,
-    \\    PRIMARY KEY (pack_id, sha),
-    \\    FOREIGN KEY (pack_id) REFERENCES git_packs (id),
-    \\    FOREIGN KEY (sha) REFERENCES git_objects (sha)
-    \\);
-    \\CREATE INDEX IF NOT EXISTS idx_git_pack_entries_sha ON git_pack_entries (sha)
-;
-
 /// Initialize all database schemas
 pub fn initializeAll(db: *Database) DatabaseError!void {
     db.exec(objects_schema) catch return DatabaseError.InitializationFailed;
     db.exec(refs_schema) catch return DatabaseError.InitializationFailed;
     db.exec(config_schema) catch return DatabaseError.InitializationFailed;
-    db.exec(packs_schema) catch return DatabaseError.InitializationFailed;
 }
 
 // ---
@@ -234,6 +196,10 @@ pub const ResultSet = struct {
             c.SQLITE_DONE => false,
             else => errorFromResultCode(result),
         };
+    }
+
+    pub fn columnInt(self: *ResultSet, index: u32) i64 {
+        return c.sqlite3_column_int64(self.stmt, @intCast(index));
     }
 
     pub fn columnText(self: *ResultSet, index: u32) ?[]const u8 {
@@ -256,6 +222,11 @@ pub const ResultSet = struct {
 
 pub const Statement = struct {
     stmt: *c.sqlite3_stmt,
+
+    pub fn bindInt(self: *Statement, index: u32, value: i64) void {
+        assert(index > 0); // SQLite indices are 1-based
+        _ = c.sqlite3_bind_int64(self.stmt, @intCast(index), value);
+    }
 
     pub fn bindText(self: *Statement, index: u32, text: []const u8) void {
         assert(index > 0); // SQLite indices are 1-based
@@ -282,6 +253,8 @@ pub const Statement = struct {
     }
 };
 
+const BUSY_TIMEOUT_MS = 30_000;
+
 pub const Database = struct {
     db: *c.sqlite3,
     allocator: std.mem.Allocator,
@@ -299,6 +272,8 @@ pub const Database = struct {
             return errorFromResultCode(result);
         }
         assert(db != null);
+        // Wait for another push to finish rather than fail
+        _ = c.sqlite3_busy_timeout(db, BUSY_TIMEOUT_MS);
         return Database{ .db = db.?, .allocator = allocator };
     }
 
@@ -474,16 +449,13 @@ pub const ObjectDatabase = struct {
 
     const Self = @This();
 
-    pub const Object = struct {
-        object_type: ObjectType,
-        data: []const u8,
-
-        pub fn deinit(self: Object, allocator: std.mem.Allocator) void {
-            allocator.free(self.data);
-        }
-    };
-
     pub fn init(db: *Database) DatabaseError!Self {
+        const table = db.oneText(db.allocator, "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'git_objects'", &.{}) catch return DatabaseError.ReadFailed;
+        if (table) |name| {
+            db.allocator.free(name);
+            var statement = db.prepare("SELECT base_id FROM git_objects LIMIT 0") catch return DatabaseError.OldDatabase;
+            statement.finalize();
+        }
         db.exec(objects_schema) catch return DatabaseError.InitializationFailed;
         return .{ .db = db };
     }
@@ -500,21 +472,30 @@ pub const ObjectDatabase = struct {
         return &statement.*.?;
     }
 
-    /// Write a git object to the database
-    pub fn writeObject(self: *Self, sha: []const u8, object_type: ObjectType, data: []const u8) DatabaseError!void {
+    /// Store an object, whose base has to be there already
+    pub fn writeObject(self: *Self, oid: pack.Oid, object: pack.Packed) DatabaseError!void {
         stats.db_written += 1;
-        const stmt = self.prepared(&self.write_statement, "INSERT OR REPLACE INTO git_objects (sha, type, data) VALUES (?, ?, ?)") catch return DatabaseError.WriteFailed;
+        const stmt = self.prepared(&self.write_statement,
+            \\INSERT INTO git_objects (sha, type, size, base_id, data_size, data)
+            \\VALUES (?1, ?2, ?3, (SELECT id FROM git_objects WHERE sha = ?4), ?5, ?6)
+            \\RETURNING base_id
+        ) catch return DatabaseError.WriteFailed;
         defer stmt.reset();
 
-        stmt.bindText(1, sha);
-        stmt.bindText(2, object_type.toString());
-        stmt.bindBlob(3, data);
+        const sha = std.fmt.bytesToHex(oid, .lower);
+        stmt.bindText(1, &sha);
+        stmt.bindText(2, @tagName(object.object_type));
+        stmt.bindInt(3, std.math.cast(i64, object.size) orelse return DatabaseError.WriteFailed);
+        const base_sha = std.fmt.bytesToHex(object.base orelse std.mem.zeroes(pack.Oid), .lower);
+        if (object.base != null) stmt.bindText(4, &base_sha);
+        stmt.bindInt(5, std.math.cast(i64, object.data_size) orelse return DatabaseError.WriteFailed);
+        stmt.bindBlob(6, object.data);
 
         var results = stmt.execute();
-        if (results.next() catch return DatabaseError.WriteFailed) {
-            // INSERT should not return any rows, so if next() returns true, something is wrong
-            return DatabaseError.WriteFailed;
-        }
+        if (!(results.next() catch return DatabaseError.WriteFailed)) return DatabaseError.WriteFailed;
+        // A delta without its base is useless
+        if (object.base != null and results.columnInt(0) == 0) return DatabaseError.WriteFailed;
+        if (results.next() catch return DatabaseError.WriteFailed) return DatabaseError.WriteFailed;
     }
 
     /// Check if an object exists
@@ -528,74 +509,54 @@ pub const ObjectDatabase = struct {
         return results.next() catch return DatabaseError.ReadFailed;
     }
 
-    /// Read object data by SHA
-    pub fn readObject(self: *Self, allocator: std.mem.Allocator, sha: []const u8) DatabaseError!?Object {
+    /// Read an object as it's stored. The caller frees the data.
+    pub fn readObject(self: *Self, allocator: std.mem.Allocator, oid: pack.Oid) DatabaseError!?pack.Packed {
         stats.db_read += 1;
-        const stmt = self.prepared(&self.read_statement, "SELECT type, data FROM git_objects WHERE sha = ?") catch return DatabaseError.ReadFailed;
+        const stmt = self.prepared(&self.read_statement,
+            \\SELECT o.type, o.size, o.data_size, o.data, b.sha
+            \\FROM git_objects o LEFT JOIN git_objects b ON b.id = o.base_id
+            \\WHERE o.sha = ?
+        ) catch return DatabaseError.ReadFailed;
         defer stmt.reset();
 
-        stmt.bindText(1, sha);
+        const sha = std.fmt.bytesToHex(oid, .lower);
+        stmt.bindText(1, &sha);
         var results = stmt.execute();
+        if (!(results.next() catch return DatabaseError.ReadFailed)) return null;
 
-        if (results.next() catch return DatabaseError.ReadFailed) {
-            const object_type_str = results.columnText(0) orelse return DatabaseError.ReadFailed;
-            const data = results.columnBlob(1) orelse return DatabaseError.ReadFailed;
-
-            const object_type = ObjectType.fromString(object_type_str) orelse return DatabaseError.ReadFailed;
-            return Object{
-                .object_type = object_type,
-                .data = allocator.dupe(u8, data) catch return DatabaseError.ReadFailed,
-            };
+        const type_name = results.columnText(0) orelse return DatabaseError.ReadFailed;
+        const data = results.columnBlob(3) orelse return DatabaseError.ReadFailed;
+        var base: ?pack.Oid = null;
+        if (results.columnText(4)) |base_sha| {
+            base = undefined;
+            _ = std.fmt.hexToBytes(&base.?, base_sha) catch return DatabaseError.ReadFailed;
         }
-
-        return null;
+        return .{
+            .object_type = std.meta.stringToEnum(ObjectType, type_name) orelse return DatabaseError.ReadFailed,
+            .size = std.math.cast(u64, results.columnInt(1)) orelse return DatabaseError.ReadFailed,
+            .base = base,
+            .data_size = std.math.cast(u64, results.columnInt(2)) orelse return DatabaseError.ReadFailed,
+            .data = allocator.dupe(u8, data) catch return DatabaseError.ReadFailed,
+        };
     }
 
-    /// Read an annotated tag, or null if the SHA is anything else
-    pub fn readTag(self: *Self, allocator: std.mem.Allocator, sha: []const u8) DatabaseError!?[]const u8 {
-        return self.db.oneText(allocator, "SELECT data FROM git_objects WHERE sha = ? AND type = 'tag'", &[_][]const u8{sha}) catch return DatabaseError.ReadFailed;
-    }
+    /// How many deltas an object is made of
+    pub fn countDeltas(self: *Self, oid: pack.Oid) DatabaseError!u32 {
+        var stmt = self.db.prepare(
+            \\WITH RECURSIVE chain (base_id) AS (
+            \\    SELECT base_id FROM git_objects WHERE sha = ?
+            \\    UNION ALL
+            \\    SELECT o.base_id FROM chain JOIN git_objects o ON o.id = chain.base_id
+            \\)
+            \\SELECT count(base_id) FROM chain
+        ) catch return DatabaseError.ReadFailed;
+        defer stmt.finalize();
 
-    /// Whether every object's references are in the database too. Reads every commit, tag and tree.
-    pub fn isWhole(self: *Self, allocator: std.mem.Allocator) DatabaseError!bool {
-        var arena = std.heap.ArenaAllocator.init(allocator);
-        defer arena.deinit();
-
-        var present = std.AutoHashMap([20]u8, void).init(arena.allocator());
-        var shas = self.db.prepare("SELECT sha FROM git_objects") catch return DatabaseError.ReadFailed;
-        defer shas.finalize();
-        var sha_rows = shas.execute();
-        while (sha_rows.next() catch return DatabaseError.ReadFailed) {
-            var oid: [20]u8 = undefined;
-            _ = std.fmt.hexToBytes(&oid, sha_rows.columnText(0) orelse return false) catch return false;
-            present.put(oid, {}) catch return DatabaseError.ReadFailed;
-        }
-
-        var parents = self.db.prepare("SELECT type, data FROM git_objects WHERE type != 'blob'") catch return DatabaseError.ReadFailed;
-        defer parents.finalize();
-        var rows = parents.execute();
-        while (rows.next() catch return DatabaseError.ReadFailed) {
-            stats.db_read += 1;
-            const object_type = ObjectType.fromString(rows.columnText(0) orelse return false) orelse return false;
-            const data = rows.columnBlob(1) orelse return false;
-            switch (object_type) {
-                .blob => {},
-                .commit => {
-                    const commit = git.CommitHeader.parse(data) catch return false;
-                    if (!present.contains(commit.tree)) return false;
-                    var iterator = commit.parents();
-                    while (iterator.next() catch return false) |parent| if (!present.contains(parent)) return false;
-                },
-                .tag => if (!present.contains(git.tagTarget(data) catch return false)) return false,
-                .tree => {
-                    var entries = git.TreeEntries{ .data = data };
-                    while (entries.next() catch return false) |entry| {
-                        if (entry.kind != .submodule and !present.contains(entry.oid)) return false;
-                    }
-                },
-            }
-        }
-        return true;
+        const sha = std.fmt.bytesToHex(oid, .lower);
+        stmt.bindText(1, &sha);
+        var results = stmt.execute();
+        if (!(results.next() catch return DatabaseError.ReadFailed)) return DatabaseError.ReadFailed;
+        return std.math.cast(u32, results.columnInt(0)) orelse DatabaseError.ReadFailed;
     }
 
     /// Get total object count
@@ -604,6 +565,70 @@ pub const ObjectDatabase = struct {
         defer allocator.free(count_str);
 
         return std.fmt.parseInt(u64, count_str, 10) catch return DatabaseError.ReadFailed;
+    }
+};
+
+
+/// Reads whole objects, remembering recent ones since many are deltas of each other
+pub const ObjectReader = struct {
+    arena: std.heap.ArenaAllocator,
+    objects: *ObjectDatabase,
+    recent: std.AutoHashMapUnmanaged(pack.Oid, Object) = .empty,
+    recent_bytes: usize = 0,
+
+    pub const Object = struct { object_type: ObjectType, data: []const u8 };
+
+    const MAX_BYTES = 96 * 1024 * 1024;
+
+    pub fn init(allocator: std.mem.Allocator, objects: *ObjectDatabase) ObjectReader {
+        return .{ .arena = std.heap.ArenaAllocator.init(allocator), .objects = objects };
+    }
+
+    pub fn deinit(self: *ObjectReader) void {
+        self.arena.deinit();
+    }
+
+    /// Let go of everything read so far, if there's a lot of it
+    pub fn trim(self: *ObjectReader) void {
+        if (self.recent_bytes < MAX_BYTES) return;
+        self.recent = .empty;
+        self.recent_bytes = 0;
+        _ = self.arena.reset(.retain_capacity);
+    }
+
+    /// Null if the database doesn't have it. The data is good until `trim`.
+    pub fn read(self: *ObjectReader, oid: pack.Oid) (DatabaseError || pack.PackError)!?Object {
+        const allocator = self.arena.allocator();
+
+        // Follow bases back to something whole
+        const Delta = struct { oid: pack.Oid, stored: pack.Packed };
+        var deltas = std.ArrayList(Delta).init(allocator);
+        var next = oid;
+        var object: Object = while (true) {
+            if (self.recent.get(next)) |object| break object;
+            const stored = try self.objects.readObject(allocator, next) orelse {
+                return if (deltas.items.len == 0) null else DatabaseError.ReadFailed;
+            };
+            const base = stored.base orelse {
+                const object = Object{ .object_type = stored.object_type, .data = try pack.inflate(allocator, stored.data, stored.size) };
+                try self.remember(next, object);
+                break object;
+            };
+            try deltas.append(.{ .oid = next, .stored = stored });
+            next = base;
+        };
+
+        while (deltas.pop()) |delta| {
+            const instructions = try pack.inflate(allocator, delta.stored.data, delta.stored.data_size);
+            object.data = try pack.applyDelta(allocator, object.data, instructions);
+            try self.remember(delta.oid, object);
+        }
+        return object;
+    }
+
+    fn remember(self: *ObjectReader, oid: pack.Oid, object: Object) error{OutOfMemory}!void {
+        try self.recent.put(self.arena.allocator(), oid, object);
+        self.recent_bytes += object.data.len;
     }
 };
 
@@ -775,75 +800,58 @@ test "ConfigDatabase listAll" {
     try testing.expectEqualStrings("Jane", entries[1].value);
 }
 
-test "ObjectDatabase store and get" {
+test "ObjectReader reads whole objects and deltas" {
     const allocator = testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
     var db = try Database.open(allocator, ":memory:");
     defer db.close();
-
     var object_db = try ObjectDatabase.init(&db);
     defer object_db.deinit();
 
-    const sha = "abcdef1234567890abcdef1234567890abcdef12";
-    const object_type = ObjectType.blob;
-    const data = "Hello, World!";
+    const empty = [_]u8{0xe} ** 20;
+    const whole = [_]u8{0xa} ** 20;
+    const delta = [_]u8{0xb} ** 20;
+    const missing = [_]u8{0xc} ** 20;
+    const instructions = "\x0b\x08\x91\x06\x05\x03abc";
+    const stored_delta = pack.Packed{
+        .object_type = .blob,
+        .size = 8,
+        .base = whole,
+        .data_size = instructions.len,
+        .data = try pack.deflate(arena.allocator(), instructions),
+    };
 
-    try object_db.writeObject(sha, object_type, data);
+    try testing.expectError(DatabaseError.WriteFailed, object_db.writeObject(delta, stored_delta));
+    try db.exec("DELETE FROM git_objects");
+    for ([_]pack.Oid{ empty, whole }, [_][]const u8{ "", "hello world" }) |oid, data| {
+        try object_db.writeObject(oid, .{
+            .object_type = .blob,
+            .size = data.len,
+            .base = null,
+            .data_size = data.len,
+            .data = try pack.deflate(arena.allocator(), data),
+        });
+    }
+    try object_db.writeObject(delta, stored_delta);
+    try testing.expect(try object_db.hasObject("0a" ** 20));
+    try testing.expectEqual(0, try object_db.countDeltas(whole));
+    try testing.expectEqual(1, try object_db.countDeltas(delta));
 
-    const result = try object_db.readObject(allocator, sha);
-    defer if (result) |r| r.deinit(allocator);
-
-    try testing.expect(result != null);
-    try testing.expect(result.?.object_type == object_type);
-    try testing.expectEqualStrings(data, result.?.data);
+    var reader = ObjectReader.init(allocator, &object_db);
+    defer reader.deinit();
+    try testing.expectEqualStrings("worldabc", (try reader.read(delta)).?.data);
+    try testing.expectEqualStrings("hello world", (try reader.read(whole)).?.data);
+    try testing.expectEqualStrings("", (try reader.read(empty)).?.data);
+    try testing.expect(try reader.read(missing) == null);
 }
 
-test "ObjectDatabase stores empty objects" {
+test "ObjectDatabase refuses an old database" {
     const allocator = testing.allocator;
     var db = try Database.open(allocator, ":memory:");
     defer db.close();
-
-    var object_db = try ObjectDatabase.init(&db);
-    defer object_db.deinit();
-
-    const sha = "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391";
-    try object_db.writeObject(sha, ObjectType.blob, "");
-
-    const result = (try object_db.readObject(allocator, sha)).?;
-    defer result.deinit(allocator);
-    try testing.expectEqualStrings("", result.data);
-}
-
-test "ObjectDatabase knows when it's whole" {
-    const allocator = testing.allocator;
-    var db = try Database.open(allocator, ":memory:");
-    defer db.close();
-
-    var object_db = try ObjectDatabase.init(&db);
-    defer object_db.deinit();
-    try testing.expect(try object_db.isWhole(allocator));
-
-    const tree = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
-    try object_db.writeObject("1111111111111111111111111111111111111111", .commit, "tree " ++ tree ++ "\nauthor a\n");
-    try testing.expect(!try object_db.isWhole(allocator));
-    try object_db.writeObject(tree, .tree, "");
-    try testing.expect(try object_db.isWhole(allocator));
-}
-
-test "ObjectDatabase exists" {
-    const allocator = testing.allocator;
-    var db = try Database.open(allocator, ":memory:");
-    defer db.close();
-
-    var object_db = try ObjectDatabase.init(&db);
-    defer object_db.deinit();
-
-    const sha = "1111111111111111111111111111111111111111";
-
-    try testing.expect(!(try object_db.hasObject(sha)));
-
-    try object_db.writeObject(sha, ObjectType.commit, "commit data");
-
-    try testing.expect(try object_db.hasObject(sha));
+    try db.exec("CREATE TABLE git_objects (sha TEXT PRIMARY KEY, type TEXT NOT NULL, data BLOB NOT NULL)");
+    try testing.expectError(DatabaseError.OldDatabase, ObjectDatabase.init(&db));
 }
 
 test "RefDatabase setRef and getRef" {

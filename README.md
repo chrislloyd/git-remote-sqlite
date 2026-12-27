@@ -15,7 +15,7 @@
 1. Prerequisites:
 
 * [Git](https://git-scm.com) >= 1.6.6
-* [SQLite](https://sqlite.org) >= 3.0.0
+* [SQLite](https://sqlite.org) >= 3.35.0
 
 2. Download and extract the latest release for your platform:
 
@@ -76,7 +76,7 @@ git-remote-sqlite config myapp.db --unset receive.denyDeletes
 
 The [database schema](docs/schema.md) includes:
 
-- `git_objects` - stores all Git objects with their SHA, type, and data
+- `git_objects` - stores all Git objects with their SHA, type, size and data. The data is compressed, and often a delta, just as Git packs it
 - `git_refs` - tracks branches and tags
 - `git_symbolic_refs` - handles HEAD and other symbolic references
 
@@ -95,10 +95,9 @@ SQLite to S3
 
 ### How does performance compare to regular Git?
 
-Pushing or fetching a commit takes about as long as it does with a bare repository, however
-long the history is. However:
-- Objects are stored whole, so a database can be 15 times the size of a packed repository
-- First pushes and clones of repositories with thousands of commits take two to three times as long
+About the same as a bare repository, for pushing and fetching a commit as well as for first
+pushes and clones. How long a push or fetch takes depends on what's new, not on how long the
+history is. A database is around a third bigger than a packed repository.
 
 Run `src/bench.py` to measure it on your own repositories.
 
@@ -113,8 +112,9 @@ Yes! **git-remote-sqlite** is a standard Git remote helper. You can:
 
 ### Is the database format stable?
 
-The schema is documented in [docs/schema.md](docs/schema.md). While I may
-add tables (like pack support), I'll try not to break existing tables without an automatic migration plan.
+Not yet. The schema is documented in [docs/schema.md](docs/schema.md). A database from a version
+that stored objects differently is refused and left as it is. To move one, clone it with the version
+that made it, then push the clone to a new database.
 
 ### What about security?
 
@@ -130,6 +130,5 @@ Probably not. **git-remote-sqlite** is not 1.0 yet. It _definitely_ has bugs, pe
 ## TODO
 
 - [ ] Git hook support
-- [ ] Pack-file management
 - [ ] Full support for protocol commands
 - [ ] Performance profiling for large repos

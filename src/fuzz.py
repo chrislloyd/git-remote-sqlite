@@ -100,7 +100,10 @@ class Differential:
             if roll < .25:
                 mode, sha = "160000", "%040x" % r.getrandbits(160)
             else:
-                data = r.choice([b"", b"\0", b"\n", r.randbytes(r.randrange(2000)), b"line\n" * r.randrange(3000)])
+                data = r.choice([b"", b"\0", b"\n", r.randbytes(r.randrange(2000)), b"line\n" * r.randrange(3000),
+                                 # Similar to one another, so git stores them as deltas
+                                 *[b"".join(b"%d\n" % (i if i != changed else -n) for i in range(1500))
+                                   for changed, n in [(r.randrange(1500), r.randrange(99))] * 3]])
                 sha = out(c, "hash-object", "-w", "--stdin", stdin=data)
                 mode = r.choice(["100644", "100644", "100755", "120000"])
                 if mode == "120000" and not data.strip(b"\0\n"):
@@ -251,7 +254,7 @@ def race(seed, dir, workers=4, rounds=5):
     git(f"{dir}/base", "push", "-q", sql, "main")
 
     def work(i):
-        r, c, landed, busy = random.Random(seed * 100 + i), f"{dir}/w{i}", [], 0
+        r, c, landed = random.Random(seed * 100 + i), f"{dir}/w{i}", []
         git(dir, "clone", "-q", "-b", "main", f"{dir}/base", c)
         for n in range(rounds):
             tree = out(c, "rev-parse", "HEAD^{tree}")
@@ -262,26 +265,21 @@ def race(seed, dir, workers=4, rounds=5):
             if any(l.split("\t")[0] in " *" and l.split("\t")[1].endswith(":refs/heads/main")
                    for l in p.stdout.decode().splitlines() if l.count("\t") == 2):
                 landed.append(head)
-            elif b"DatabaseError" in p.stderr or b"SQLiteBusy" in p.stderr or b"InitializationFailed" in p.stderr:
-                busy += 1  # Refused cleanly because another push held the lock
-            for _ in range(200):
-                if git(c, "fetch", "-q", sql, "+main:refs/remotes/o/main", check=False).returncode == 0:
-                    break
-                time.sleep(.01)
-            else:
-                raise Mismatch("fetch never got the lock")
+            elif b"(fetch first)" not in p.stdout and b"(non-fast-forward)" not in p.stdout:
+                raise Mismatch(f"push failed for another reason: {p.stdout.decode()}{p.stderr.decode()[-600:]}")
+            git(c, "fetch", "-q", sql, "+main:refs/remotes/o/main")
             git(c, "update-ref", "refs/heads/main", "refs/remotes/o/main")
-        return landed, busy
+        return landed
 
     with concurrent.futures.ThreadPoolExecutor(workers) as pool:
         done = list(pool.map(work, range(workers)))
     git(dir, "clone", "-q", "--mirror", sql, "final")
     git(f"{dir}/final", "fsck", "--full")
     history = set(out(f"{dir}/final", "rev-list", "main").split())
-    lost = [h for landed, _ in done for h in landed if h not in history]
+    lost = [h for landed in done for h in landed if h not in history]
     if lost:
         raise Mismatch(f"{len(lost)} accepted pushes are missing from main")
-    return sum(len(l) for l, _ in done), sum(b for _, b in done)
+    return sum(len(landed) for landed in done)
 
 
 def one(job):
@@ -296,10 +294,10 @@ def one(job):
             if seed % 10 == 9:
                 return seed, None, 0, race(seed, dir)
             fuzz = Differential(seed, dir)
-            return seed, None, fuzz.run(steps), (0, 0)
+            return seed, None, fuzz.run(steps), 0
         except (Mismatch, subprocess.TimeoutExpired) as e:
             log = "\n".join(fuzz.log[-15:]) if fuzz else "race"
-            return seed, f"{e}\n--- last steps\n{log}", 0, (0, 0)
+            return seed, f"{e}\n--- last steps\n{log}", 0, 0
 
 
 def main():
@@ -314,7 +312,7 @@ def main():
         _, error, _, _ = one((a.seed, a.steps))
         print(error or "ok"); sys.exit(bool(error))
 
-    runs = pushes = landed = busy = failures = 0
+    runs = pushes = landed = failures = 0
     deadline = time.time() + a.seconds
     seeds = iter(range(a.start, a.start + 10**7))
     with concurrent.futures.ProcessPoolExecutor(a.jobs) as pool:
@@ -322,14 +320,14 @@ def main():
         while todo:
             done, todo = concurrent.futures.wait(todo, return_when=concurrent.futures.FIRST_COMPLETED)
             for f in done:
-                seed, error, n, (l, b) = f.result()
-                runs += 1; pushes += n; landed += l; busy += b
+                seed, error, n, l = f.result()
+                runs += 1; pushes += n; landed += l
                 if error:
                     failures += 1
                     print(f"✗ replay with --seed {seed} --steps {a.steps}\n{error}\n", flush=True)
                 if time.time() < deadline and (a.keep_going or not failures):
                     todo.add(pool.submit(one, (next(seeds), a.steps)))
-    print(f"{runs} runs, {pushes} pushes compared with git, {landed} racing pushes landed ({busy} refused while locked), {failures} failures (started at {a.start})")
+    print(f"{runs} runs, {pushes} pushes compared with git, {landed} racing pushes landed, {failures} failures (started at {a.start})")
     sys.exit(bool(failures))
 
 

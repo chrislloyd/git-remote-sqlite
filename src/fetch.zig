@@ -2,24 +2,15 @@ const std = @import("std");
 const git = @import("git.zig");
 const pack = @import("pack.zig");
 const sqlite = @import("sqlite.zig");
+const stats = &@import("stats.zig").stats;
 const c = git.c;
 
 // ---
 
-const Oid = [20]u8;
+const Oid = pack.Oid;
 const OidSet = std.AutoHashMapUnmanaged(Oid, void);
 
-pub const FetchError = error{ DatabaseError, OutOfMemory } || pack.PackError;
-
-/// Below this many objects, write them loose like git does, so small fetches don't pile up packs
-const LOOSE_LIMIT = 100;
-
-/// How much commit and tree data to hold on to between finding objects and writing them
-const KEEP_LIMIT = 64 * 1024 * 1024;
-
-/// How much to read before compressing it all at once
-const BATCH_SIZE = 8 * 1024 * 1024;
-const BATCH_COUNT = 10_000;
+pub const FetchError = sqlite.DatabaseError || pack.PackError || git.GitError;
 
 /// Copies what `wants` can reach from the database into the repository, leaving out what the
 /// repository already has.
@@ -30,10 +21,10 @@ pub fn fetch(allocator: std.mem.Allocator, objects: *sqlite.ObjectDatabase, repo
     const odb = try repo.raw.getOdb();
     defer c.git_odb_free(odb);
 
-    var scratch = std.heap.ArenaAllocator.init(allocator);
-    defer scratch.deinit();
+    var reader = sqlite.ObjectReader.init(allocator, objects);
+    defer reader.deinit();
 
-    var fetcher = Fetcher{ .allocator = arena.allocator(), .scratch = &scratch, .objects = objects, .repo = repo, .odb = odb };
+    var fetcher = Fetcher{ .allocator = arena.allocator(), .reader = &reader, .repo = repo, .odb = odb };
     try fetcher.findCommits(wants);
     try fetcher.findTrees();
     try fetcher.writeFound();
@@ -43,13 +34,11 @@ pub fn fetch(allocator: std.mem.Allocator, objects: *sqlite.ObjectDatabase, repo
 
 const Fetcher = struct {
     allocator: std.mem.Allocator,
-    scratch: *std.heap.ArenaAllocator,
-    objects: *sqlite.ObjectDatabase,
+    reader: *sqlite.ObjectReader,
     repo: *git.Repository,
     odb: *c.git_odb,
 
-    found: std.ArrayListUnmanaged(Found) = .empty,
-    kept_bytes: usize = 0,
+    found: std.AutoArrayHashMapUnmanaged(Oid, void) = .empty,
     seen: OidSet = .empty,
     /// Trees to look through, and the commit or tree each is likely to resemble
     trees: std.ArrayListUnmanaged(PendingTree) = .empty,
@@ -57,12 +46,6 @@ const Fetcher = struct {
     tree_of: std.AutoHashMapUnmanaged(Oid, Oid) = .empty,
     /// Whether the repository has any of the history we were asked for
     has_history: bool = false,
-
-    const Found = struct {
-        oid: Oid,
-        object_type: sqlite.ObjectType,
-        data: ?[]const u8,
-    };
 
     const PendingTree = struct {
         oid: Oid,
@@ -78,18 +61,18 @@ const Fetcher = struct {
         var dangling: OidSet = .empty;
         while (true) {
             while (pending.pop()) |oid| {
-                defer _ = self.scratch.reset(.retain_capacity);
+                defer self.reader.trim();
                 if ((try self.seen.getOrPut(self.allocator, oid)).found_existing) continue;
 
                 const object = try self.read(oid);
                 switch (object.object_type) {
-                    .blob => try self.add(oid, object),
+                    .blob => try self.found.put(self.allocator, oid, {}),
                     .commit => {
                         if (!dangling.contains(oid) and self.repositoryHas(oid)) {
                             try present.append(self.allocator, oid);
                             continue;
                         }
-                        try self.add(oid, object);
+                        try self.found.put(self.allocator, oid, {});
                         const commit = try git.CommitHeader.parse(object.data);
                         try self.tree_of.put(self.allocator, oid, commit.tree);
 
@@ -105,7 +88,7 @@ const Fetcher = struct {
                         });
                     },
                     .tag => {
-                        try self.add(oid, object);
+                        try self.found.put(self.allocator, oid, {});
                         try pending.append(self.allocator, try git.tagTarget(object.data));
                     },
                     .tree => {
@@ -142,7 +125,7 @@ const Fetcher = struct {
         var base_entries: std.StringHashMapUnmanaged(git.TreeEntries.Entry) = .empty;
 
         while (self.trees.pop()) |pending| {
-            defer _ = self.scratch.reset(.retain_capacity);
+            defer self.reader.trim();
             // Without shared history everything is new, and `seen` is enough
             const base: ?Oid = if (!self.has_history) null else switch (pending.base) {
                 .none => null,
@@ -159,7 +142,7 @@ const Fetcher = struct {
             }
 
             const object = try self.read(pending.oid);
-            try self.add(pending.oid, object);
+            try self.found.put(self.allocator, pending.oid, {});
             var entries = git.TreeEntries{ .data = object.data };
             while (try entries.next()) |entry| {
                 if (entry.kind == .submodule) continue;
@@ -176,64 +159,46 @@ const Fetcher = struct {
                     if ((try self.seen.getOrPut(self.allocator, entry.oid)).found_existing) continue;
                     // A blob has nothing under it, so having it is enough
                     if (self.has_history and self.repositoryHas(entry.oid)) continue;
-                    try self.found.append(self.allocator, .{ .oid = entry.oid, .object_type = .blob, .data = null });
+                    try self.found.put(self.allocator, entry.oid, {});
                 }
             }
         }
     }
 
     fn writeFound(self: *Fetcher) FetchError!void {
-        if (self.found.items.len == 0) return;
+        if (self.found.count() == 0) return;
 
-        if (self.found.items.len < LOOSE_LIMIT) {
-            for (self.found.items) |found| {
-                defer _ = self.scratch.reset(.retain_capacity);
-                const data = found.data orelse (try self.read(found.oid)).data;
-                const written = try git.writeObjectRaw(&self.repo.raw, found.object_type.toString(), data);
-                if (!std.mem.eql(u8, &written.oid.id, &found.oid)) return error.WrongSha;
-            }
-            return;
-        }
+        var scratch = std.heap.ArenaAllocator.init(self.allocator);
+        defer scratch.deinit();
 
-        var writer = try pack.PackWriter.init(self.allocator, &self.repo.raw, self.found.items.len);
+        var writer = try pack.PackWriter.init(self.allocator, self.found.count());
         defer writer.deinit();
+        for (self.found.keys()) |oid| {
+            defer _ = scratch.reset(.retain_capacity);
+            defer self.reader.trim();
+            const stored = try self.reader.objects.readObject(scratch.allocator(), oid) orelse return error.ReadFailed;
 
-        var batch: std.ArrayListUnmanaged(pack.Object) = .empty;
-        var batch_bytes: usize = 0;
-        for (self.found.items) |found| {
-            const data = found.data orelse (try self.read(found.oid)).data;
-            try batch.append(self.allocator, .{
-                .oid = found.oid,
-                .object_type = try git.objectTypeId(found.object_type.toString()),
-                .data = data,
-            });
-            batch_bytes += data.len;
-            if (batch_bytes >= BATCH_SIZE or batch.items.len >= BATCH_COUNT) {
-                try writer.add(self.scratch.allocator(), batch.items);
-                _ = self.scratch.reset(.retain_capacity);
-                batch.clearRetainingCapacity();
-                batch_bytes = 0;
+            const usable = if (stored.base) |base| self.found.contains(base) or (self.has_history and self.repositoryHas(base)) else true;
+            if (usable) {
+                try writer.add(stored);
+            } else {
+                const object = try self.read(oid);
+                try writer.add(.{
+                    .object_type = object.object_type,
+                    .size = object.data.len,
+                    .base = null,
+                    .data_size = object.data.len,
+                    .data = try pack.deflate(scratch.allocator(), object.data),
+                });
             }
+            stats.repo_written += 1;
         }
-        try writer.add(self.scratch.allocator(), batch.items);
         try writer.finish();
     }
 
-    fn add(self: *Fetcher, oid: Oid, object: sqlite.ObjectDatabase.Object) FetchError!void {
-        const keep = self.kept_bytes < KEEP_LIMIT;
-        if (keep) self.kept_bytes += object.data.len;
-        try self.found.append(self.allocator, .{
-            .oid = oid,
-            .object_type = object.object_type,
-            .data = if (keep) try self.allocator.dupe(u8, object.data) else null,
-        });
-    }
-
-    /// The data is only good until scratch is next reset
-    fn read(self: *Fetcher, oid: Oid) FetchError!sqlite.ObjectDatabase.Object {
-        const sha = std.fmt.bytesToHex(oid, .lower);
-        const object = self.objects.readObject(self.scratch.allocator(), &sha) catch return error.DatabaseError;
-        return object orelse error.DatabaseError;
+    /// The data is good until the reader is next trimmed
+    fn read(self: *Fetcher, oid: Oid) FetchError!sqlite.ObjectReader.Object {
+        return try self.reader.read(oid) orelse error.ReadFailed;
     }
 
     fn repositoryHas(self: *Fetcher, oid: Oid) bool {

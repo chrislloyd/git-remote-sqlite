@@ -1,6 +1,7 @@
 const std = @import("std");
 const sqlite = @import("sqlite.zig");
 const fetcher = @import("fetch.zig");
+const pack = @import("pack.zig");
 const protocol = @import("protocol.zig");
 const git = @import("git.zig");
 const transport = @import("transport.zig");
@@ -29,7 +30,6 @@ pub const Remote = struct {
     allocator: std.mem.Allocator,
     repo: *git.Repository,
     push_options: PushOptions = .{},
-    is_whole: bool = false,
     /// SHAs that --force-with-lease expects refs to have
     expected_refs: std.StringHashMapUnmanaged([]const u8) = .empty,
 
@@ -45,7 +45,10 @@ pub const Remote = struct {
         };
 
         // Initialize database components with automatic schema migration
-        remote.objects = sqlite.ObjectDatabase.init(remote.db) catch return Error.DatabaseError;
+        remote.objects = sqlite.ObjectDatabase.init(remote.db) catch |err| return switch (err) {
+            error.OldDatabase => err,
+            else => Error.DatabaseError,
+        };
         remote.refs = sqlite.RefDatabase.init(remote.db) catch return Error.DatabaseError;
 
         return remote;
@@ -133,12 +136,17 @@ pub const Remote = struct {
 
     /// What an annotated tag comes down to, or null if it's not one
     fn peelTag(self: *Remote, allocator: std.mem.Allocator, sha: []const u8) !?[]const u8 {
-        var target: ?[]const u8 = null;
-        while (true) {
-            const data = (self.objects.readTag(allocator, target orelse sha) catch return Error.DatabaseError) orelse return target;
-            defer allocator.free(data);
-            target = try allocator.dupe(u8, &std.fmt.bytesToHex(try git.tagTarget(data), .lower));
+        var reader = sqlite.ObjectReader.init(self.allocator, &self.objects);
+        defer reader.deinit();
+
+        var oid = (try git.RawOid.fromStr(sha)).oid.id;
+        var is_tag = false;
+        while (true) : (is_tag = true) {
+            const stored = try self.objects.readObject(reader.arena.allocator(), oid) orelse return Error.DatabaseError;
+            if (stored.object_type != .tag) break;
+            oid = try git.tagTarget((try reader.read(oid)).?.data);
         }
+        return if (is_tag) try allocator.dupe(u8, &std.fmt.bytesToHex(oid, .lower)) else null;
     }
 
     pub fn fetch(self: *Remote, _: std.mem.Allocator, fetch_cmd: protocol.Command.Fetch) Error!protocol.Response.Fetch {
@@ -180,37 +188,37 @@ pub const Remote = struct {
         const results = try allocator.alloc(protocol.Response.Push.PushResult, push_cmd.refspecs.len);
 
         // Shared by the batch, so refs with common history only walk it once
-        var objects = self.repo.walkObjects();
-        defer objects.deinit();
+        var walk = self.repo.walkObjects();
+        defer walk.deinit();
 
         // Lock before reading refs, so nobody can move one between our check and our write
         self.db.exec("BEGIN IMMEDIATE") catch return Error.DatabaseError;
         errdefer self.db.exec("ROLLBACK") catch {};
-        self.is_whole = try self.checkWhole(allocator);
 
         var rejected = false;
         for (push_cmd.refspecs, results) |refspec, *result| {
-            self.db.exec("SAVEPOINT ref") catch return Error.DatabaseError;
-            result.* = try self.pushRef(allocator, refspec, &objects);
-            if (result.* == .@"error") {
-                rejected = true;
-                // What this ref stored is undone, so later refs can't skip it
-                objects.deinit();
-                objects = self.repo.walkObjects();
-                self.db.exec("ROLLBACK TO ref") catch return Error.DatabaseError;
-            }
-            self.db.exec("RELEASE ref") catch return Error.DatabaseError;
+            result.* = try self.pushRef(allocator, refspec, &walk);
+            if (result.* == .@"error") rejected = true;
         }
 
+        var failure: ?[]const u8 = null;
         if (self.push_options.atomic and rejected) {
-            for (results) |*result| {
-                if (result.* == .ok) {
-                    result.* = .{ .@"error" = .{ .dst = result.ok, .why = "atomic push failed" } };
-                }
-            }
+            failure = "atomic push failed";
+        } else if (!self.push_options.dry_run) {
+            self.storeObjects(&walk) catch |err| switch (err) {
+                error.OutOfMemory => return err,
+                // Git has already said why
+                error.PackFailed => failure = "git couldn't pack the objects",
+                else => return Error.DatabaseError,
+            };
         }
 
-        if (self.push_options.dry_run or (self.push_options.atomic and rejected)) {
+        if (failure) |why| {
+            for (results) |*result| {
+                if (result.* == .ok) result.* = .{ .@"error" = .{ .dst = result.ok, .why = why } };
+            }
+        }
+        if (self.push_options.dry_run or failure != null) {
             self.db.exec("ROLLBACK") catch return Error.DatabaseError;
         } else {
             self.db.exec("COMMIT") catch return Error.DatabaseError;
@@ -219,8 +227,8 @@ pub const Remote = struct {
         return .{ .results = results };
     }
 
-    /// Push one refspec. The caller undoes any writes if the result is an error.
-    fn pushRef(self: *Remote, allocator: std.mem.Allocator, refspec: []const u8, objects: *git.ObjectIterator) !protocol.Response.Push.PushResult {
+    /// Move one ref, and add the objects it needs to `walk`. Changes nothing if the result is an error.
+    fn pushRef(self: *Remote, allocator: std.mem.Allocator, refspec: []const u8, walk: *git.ObjectWalk) !protocol.Response.Push.PushResult {
         const parsed = git.Refspec.parse(refspec) catch {
             return .{ .@"error" = .{ .dst = refspec, .why = "Invalid refspec format" } };
         };
@@ -249,7 +257,7 @@ pub const Remote = struct {
             return .{ .@"error" = .{ .dst = dst, .why = why } };
         }
 
-        self.storeReachable(sha, objects) catch |err| {
+        walk.add(sha, .{ .context = self, .has = hasObject }) catch |err| {
             return .{ .@"error" = .{ .dst = dst, .why = switch (err) {
                 error.IncompleteHistory => "incomplete history, as in a shallow clone",
                 error.ObjectLookupFailed => "missing necessary objects",
@@ -287,41 +295,87 @@ pub const Remote = struct {
         return null;
     }
 
-    fn storeReachable(self: *Remote, sha: []const u8, objects: *git.ObjectIterator) git.ObjectIterator.Error!void {
-        const known = git.ObjectIterator.Known{ .context = self, .has = hasObject, .is_whole = self.is_whole };
-        try objects.start(sha);
-        while (try objects.next(known)) |found| {
-            var object = found;
-            defer object.deinit();
-
-            const object_sha = object.getSha();
-            // The walk only stops at objects the database has if the database is whole
-            if (!self.is_whole and try hasObject(self, &object_sha)) continue;
-            const object_type = sqlite.ObjectType.fromString(object.getType()) orelse return git.GitError.InvalidObjectType;
-            self.objects.writeObject(&object_sha, object_type, object.getData()) catch return Error.DatabaseError;
-        }
-    }
-
     fn hasObject(context: *anyopaque, sha: *const [40]u8) error{DatabaseError}!bool {
         const self: *Remote = @ptrCast(@alignCast(context));
         return self.objects.hasObject(sha) catch Error.DatabaseError;
     }
 
-    /// Whether having an object means having everything it refers to, so that a push can skip
-    /// what's already there. Pushes keep this true, but older versions could store a repository
-    /// with objects missing. So check once, and note the answer in the config.
-    fn checkWhole(self: *Remote, allocator: std.mem.Allocator) Error!bool {
-        var config = sqlite.ConfigDatabase.init(self.db) catch return Error.DatabaseError;
-        if (config.readConfig(allocator, WHOLE_KEY) catch return Error.DatabaseError) |value| {
-            return std.mem.eql(u8, value, "true");
+    /// Store what `walk` found, as git packs it
+    fn storeObjects(self: *Remote, walk: *git.ObjectWalk) !void {
+        if (walk.found.items.len == 0) return;
+
+        var arena = std.heap.ArenaAllocator.init(self.allocator);
+        defer arena.deinit();
+        const allocator = arena.allocator();
+
+        var lines = std.ArrayList(u8).init(allocator);
+        for (walk.edges.items) |edge| try lines.writer().print("-{s}\n", .{std.fmt.bytesToHex(edge, .lower)});
+        for (walk.found.items) |found| {
+            // Names help git find similar objects. One with a line break would end the line early.
+            const name = if (std.mem.indexOfScalar(u8, found.name, '\n') == null) found.name else "";
+            try lines.writer().print("{s} {s}\n", .{ std.fmt.bytesToHex(found.oid, .lower), name });
         }
-        const is_whole = self.objects.isWhole(self.allocator) catch return Error.DatabaseError;
-        config.writeConfig(WHOLE_KEY, if (is_whole) "true" else "false") catch return Error.DatabaseError;
-        return is_whole;
+        var reader = try pack.PackReader.create(self.allocator, &self.repo.raw, lines.items);
+        defer reader.deinit();
+        if (reader.entries.len != walk.found.items.len) return error.PackFailed;
+
+        // Bases go in before their deltas
+        const Stored = struct { object_type: git.ObjectType, deltas: u32 };
+        const stored = try allocator.alloc(?Stored, reader.entries.len);
+        @memset(stored, null);
+        var pending = std.ArrayList(u32).init(allocator);
+        for (0..reader.entries.len) |first| {
+            try pending.append(@intCast(first));
+            while (pending.getLastOrNull()) |index| {
+                if (stored[index] != null) {
+                    _ = pending.pop();
+                    continue;
+                }
+                const object_type, var object = try reader.read(index);
+                var result = Stored{ .object_type = object_type orelse undefined, .deltas = 0 };
+                if (object.base) |base| {
+                    if (reader.find(base)) |base_index| {
+                        const base_stored = stored[base_index] orelse {
+                            try pending.append(base_index);
+                            continue;
+                        };
+                        result = .{ .object_type = base_stored.object_type, .deltas = base_stored.deltas + 1 };
+                    } else {
+                        const base_object = try self.objects.readObject(allocator, base) orelse return error.PackFailed;
+                        result = .{ .object_type = base_object.object_type, .deltas = try self.objects.countDeltas(base) + 1 };
+                    }
+                }
+                object.object_type = result.object_type;
+
+                const oid = reader.entries[index].oid;
+                if (result.deltas > MAX_DELTAS) {
+                    object = try self.readWhole(allocator, oid);
+                    result.deltas = 0;
+                }
+                try self.objects.writeObject(oid, object);
+                stored[index] = result;
+            }
+        }
+    }
+
+    fn readWhole(self: *Remote, allocator: std.mem.Allocator, oid: pack.Oid) !pack.Packed {
+        const odb = try self.repo.raw.getOdb();
+        defer git.c.git_odb_free(odb);
+        var object = try git.RawOdbObject.read(odb, &.{ .oid = .{ .id = oid } });
+        defer object.deinit();
+        const data = object.getData();
+        return .{
+            .object_type = try object.getType(),
+            .size = data.len,
+            .base = null,
+            .data_size = data.len,
+            .data = try pack.deflate(allocator, data),
+        };
     }
 };
 
-const WHOLE_KEY = "sqlite.whole";
+/// Each push can add to a chain of deltas, and long ones are slow to read. Git allows 50 in one pack.
+const MAX_DELTAS = 100;
 
 fn refType(name: []const u8) []const u8 {
     if (std.mem.startsWith(u8, name, "refs/tags/")) return "tag";
@@ -356,7 +410,17 @@ pub fn run(allocator: std.mem.Allocator, process: cmd.Process) !void {
     git.init();
     var repo = try git.Repository.open(allocator, git_dir);
     defer repo.deinit();
-    var remote = try Remote.init(allocator, &db, &repo);
+    var remote = Remote.init(allocator, &db, &repo) catch |err| switch (err) {
+        error.OldDatabase => {
+            try process.stderr.print(
+                \\git-remote-sqlite: {s} was made by an older version, which stored objects differently.
+                \\To move it, clone it with that version, then push the clone to a new database.
+                \\
+            , .{parsed_url.path});
+            std.process.exit(1);
+        },
+        else => return err,
+    };
     defer remote.deinit();
 
     var protocol_handler = transport.ProtocolHandler.init(allocator, process.stdin, process.stdout, process.stderr);

@@ -226,12 +226,38 @@ test_damaged_object_is_not_fetched() {
   if git clone -q "$URL" ../clone 2>err; then die "clone accepted a damaged object"; fi
 }
 
-# Older versions could store a repository with objects missing
-test_push_repairs_an_old_database() {
-  git init -q r; cd r; commit a 1; commit a 2; git push -q "$URL" main
-  sqlite3 "${URL#sqlite://}" "DELETE FROM git_objects WHERE sha = '$(git rev-parse HEAD~1:a)';
-    DELETE FROM git_config WHERE key = 'sqlite.whole'"
-  commit a 3; git push -q "$URL" main
+test_wrong_content_is_not_fetched() {
+  git init -q r; cd r; for i in $(seq 150); do echo "$i" >"f$i"; done
+  git add .; git commit -qm many; git push -q "$URL" main
+  sqlite3 "${URL#sqlite://}" "UPDATE git_objects SET data = (SELECT data FROM git_objects
+    WHERE sha = '$(git rev-parse HEAD:f8)'), base_id = NULL WHERE sha = '$(git rev-parse HEAD:f9)'"
+  if git clone -q "$URL" ../clone 2>err; then die "clone accepted the wrong content"; fi
+}
+
+test_old_database_is_left_alone() {
+  git init -q r; cd r; commit a 1; db="${URL#sqlite://}"
+  sqlite3 "$db" "CREATE TABLE git_objects (sha TEXT PRIMARY KEY, type TEXT NOT NULL, data BLOB NOT NULL)"
+  cp "$db" ../before
+  if git push -q "$URL" main 2>err; then die "push to an old database succeeded"; fi
+  grep -q "older version" err || die "expected an explanation: $(cat err)"
+  cmp "$db" ../before || die "old database was changed"
+}
+
+# Each push of a small edit adds a delta, so make sure they stay small and don't chain forever
+test_small_edits_stay_small() {
+  git init -q r; cd r; db="${URL#sqlite://}"
+  for i in $(seq 4000); do echo "$i $RANDOM"; done >big; git add big; git commit -qm big
+  git push -q "$URL" main; before=$(sqlite3 "$db" "SELECT sum(length(data)) FROM git_objects")
+  for i in $(seq 110); do
+    sed "$((i * 30))s/\$/ edited/" big >new; mv new big; git commit -qam "$i"; git push -q "$URL" main
+  done
+  after=$(sqlite3 "$db" "SELECT sum(length(data)) FROM git_objects")
+  [ "$after" -lt $((before * 4)) ] || die "grew from $before to $after bytes"
+  longest=$(sqlite3 "$db" "WITH RECURSIVE chain (id, n) AS (
+      SELECT id, 0 FROM git_objects WHERE base_id IS NULL
+      UNION ALL SELECT o.id, n + 1 FROM chain JOIN git_objects o ON o.base_id = chain.id)
+    SELECT max(n) FROM chain")
+  [ "$longest" -le 100 ] || die "a chain has $longest deltas"
   assert_clones
 }
 
