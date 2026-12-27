@@ -156,6 +156,10 @@ class Differential:
         elif op == "gc":
             git(c, "pack-refs", "--all"); git(c, "repack", "-q", "-a", "-d", "-k")
 
+    @staticmethod
+    def clash(a, b):
+        return a.startswith(b + "/") or b.startswith(a + "/")
+
     def push(self, c):
         r, args = self.r, []
         roll = r.random()
@@ -187,7 +191,13 @@ class Differential:
                     src = r.choice([src, src + "~1", out(c, "rev-parse", src)])
                     if git(c, "rev-parse", "-q", "--verify", src, check=False).returncode == 0:
                         specs.append(f"{plus}{src}:refs/heads/{r.choice(self.BRANCHES)}")
-            specs = list({s.split(":", 1)[1]: s for s in specs}.values())
+            # Which of topic and topic/a wins, if one push adds both, depends on git's version
+            by_name = {}
+            for s in specs:
+                name = s.split(":", 1)[1]
+                if s[0] == ":" or not any(by_name[n][0] != ":" and self.clash(name, n) for n in by_name):
+                    by_name[name] = s
+            specs = list(by_name.values())
             if not specs:
                 return
         if git(c, "for-each-ref", "--count=1").stdout == b"":
@@ -197,7 +207,7 @@ class Differential:
         old = [l.split("\t")[1] for l in refs(self.bare, c)]
         new = [s.split(":", 1)[1] for s in specs]
         clash = "--prune" in args or "--all" in args or "--tags" in args or any(
-            x.startswith(y + "/") or y.startswith(x + "/") for x in new for y in old + new)
+            self.clash(x, y) for x in new for y in old + new)
         if clash:
             args = [a for a in args if a not in ("--atomic", "--dry-run")]
         results = []
