@@ -288,9 +288,6 @@ def one(job):
     seed, steps = job
     base = "/dev/shm" if os.path.isdir("/dev/shm") else None
     with tempfile.TemporaryDirectory(prefix="grs-fuzz-", dir=base) as dir:
-        with open(f"{dir}/config", "w") as f:
-            f.write(CONFIG)
-        ENV["GIT_CONFIG_GLOBAL"] = f"{dir}/config"
         fuzz = None
         try:
             if seed % 10 == 9:
@@ -310,14 +307,24 @@ def main():
     p.add_argument("--keep-going", action="store_true")
     a = p.parse_args()
     ENV["PATH"] = os.path.dirname(os.path.abspath(a.binary)) + ":" + ENV["PATH"]
+    with tempfile.NamedTemporaryFile("w", prefix="grs-fuzz-config-") as f:
+        f.write(CONFIG); f.flush()
+        ENV["GIT_CONFIG_GLOBAL"] = f.name
+        failures = run(a)
+    sys.exit(bool(failures))
+
+
+def run(a):
     if a.seed is not None:
         _, error, _, _ = one((a.seed, a.steps))
-        print(error or "ok"); sys.exit(bool(error))
+        print(error or "ok")
+        return error
 
     runs = pushes = landed = failures = 0
     deadline = time.time() + a.seconds
     seeds = iter(range(a.start, a.start + 10**7))
-    with concurrent.futures.ProcessPoolExecutor(a.jobs) as pool:
+    # Threads are enough, since the work happens in git
+    with concurrent.futures.ThreadPoolExecutor(a.jobs) as pool:
         todo = {pool.submit(one, (next(seeds), a.steps)) for _ in range(a.jobs)}
         while todo:
             done, todo = concurrent.futures.wait(todo, return_when=concurrent.futures.FIRST_COMPLETED)
@@ -330,7 +337,7 @@ def main():
                 if time.time() < deadline and (a.keep_going or not failures):
                     todo.add(pool.submit(one, (next(seeds), a.steps)))
     print(f"{runs} runs, {pushes} pushes compared with git, {landed} racing pushes landed, {failures} failures (started at {a.start})")
-    sys.exit(bool(failures))
+    return failures
 
 
 main()
