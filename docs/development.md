@@ -3,9 +3,10 @@
 ### Prerequisites
 
 * [Zig](https://ziglang.org) 0.14.0
-* [SQLite](https://www.sqlite.org) >= 3.35.0
-* [libgit2](https://libgit2.org) >= 1.2.0
-* [zlib](https://zlib.net)
+
+Zig fetches the source of [SQLite](https://www.sqlite.org) and [libgit2](https://libgit2.org), checks it against the hashes in `build.zig.zon`, and builds both in. To use installed ones instead (SQLite >= 3.35.0, libgit2 >= 1.2.0 and [zlib](https://zlib.net)), pass `-fsys=sqlite3 -fsys=git2`.
+
+The tests also use the `sqlite3` command.
 
 ## Building
 
@@ -52,3 +53,11 @@ python3 src/fuzz.py zig-out/bin/git-remote-sqlite --seconds 50
 ```
 
 A failure prints the seed that replays it. Any difference from git is a bug here unless `fuzz.py` says why it's expected.
+
+## Releasing
+
+```shell
+zig build release
+```
+
+This builds the download for every platform, whichever one you're on. On each push to main, GitHub runs them on machines that only have git (`src/smoke.sh`), then runs the tests and fuzzer on them. Pushing a `v*` tag does the same, then drafts a release with the files.

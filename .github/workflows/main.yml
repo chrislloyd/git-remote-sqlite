@@ -7,21 +7,17 @@ on:
     branches: [main]
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
-  build:
+  test:
     runs-on: ${{ matrix.os }}
-    permissions:
-      contents: write
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - os: ubuntu-latest
-            target: x86_64-linux
-          - os: macos-15 # Zig 0.14 can't link on macOS 26
-            target: x86_64-macos
-          - os: macos-15 # Zig 0.14 can't link on macOS 26
-            target: aarch64-macos
+        # Zig 0.14 can't link on macOS 26
+        os: [ubuntu-latest, macos-15, macos-15-intel]
 
     steps:
       - uses: actions/checkout@v4
@@ -32,29 +28,109 @@ jobs:
         with:
           version: 0.14.0
 
-      - name: Install dependencies (Ubuntu)
-        if: matrix.os == 'ubuntu-latest'
+      - name: Install the sqlite3 command, which the tests use
+        if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y sqlite3 libsqlite3-dev libgit2-dev
-
-      - name: Install dependencies (macOS)
-        if: startsWith(matrix.os, 'macos')
-        run: |
-          brew install sqlite libgit2
+          sudo apt-get install -y sqlite3
 
       - run: zig build
 
       - run: zig build test
 
+  download:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: mlugg/setup-zig@v2.0.1
+        with:
+          version: 0.14.0
+
+      - name: Install the sqlite3 command, which repo-db uses
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y sqlite3
+
       - run: zig build release
 
-      - name: Release
-        if: github.ref_type == 'tag'
-        uses: softprops/action-gh-release@v1
+      - uses: actions/upload-artifact@v4
+        with:
+          name: download
+          path: |
+            zig-out/git-remote-sqlite-*.tar.gz
+            zig-out/git-remote-sqlite.db
+          if-no-files-found: error
+
+  # Run what people will download on machines that didn't build it
+  try-download:
+    needs: download
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-latest, target: x86_64-linux }
+          - { os: ubuntu-24.04-arm, target: aarch64-linux }
+          - { os: macos-15, target: aarch64-macos }
+          - { os: macos-26, target: aarch64-macos }
+          - { os: macos-15-intel, target: x86_64-macos }
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: download
+
+      - run: |
+          mkdir bin
+          tar -xzf git-remote-sqlite-${{ matrix.target }}.tar.gz -C bin
+          ls -l bin
+
+      - name: Only uses what comes with macOS
+        if: runner.os == 'macOS'
+        run: |
+          otool -L bin/git-remote-sqlite
+          ! otool -L bin/git-remote-sqlite | tail -n +2 | grep -v /usr/lib/
+
+      - name: Works with only git, on new and old Linux
+        if: runner.os == 'Linux'
+        run: |
+          docker run --rm -v "$PWD:/repo" alpine:latest sh -c 'apk add -q git && sh /repo/src/smoke.sh /repo/bin'
+          docker run --rm -v "$PWD:/repo" debian:bullseye-slim sh -c 'apt-get update -qq && apt-get install -qq --no-install-recommends git >/dev/null && sh /repo/src/smoke.sh /repo/bin'
+
+      - run: sh src/smoke.sh bin
+
+      - name: Install the sqlite3 command, which the tests use
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y sqlite3
+
+      - run: bash src/e2e.sh bin/git-remote-sqlite
+
+      - run: bash src/safety.sh bin/git-remote-sqlite
+
+      - run: python3 src/fuzz.py bin/git-remote-sqlite --seconds 50
+
+  release:
+    if: github.ref_type == 'tag'
+    needs: [test, try-download]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: download
+
+      - uses: softprops/action-gh-release@v1
         with:
           draft: true
           generate_release_notes: true
           files: |
-            zig-out/git-remote-sqlite-${{ matrix.target }}.tar.gz
-            zig-out/git-remote-sqlite.db
+            git-remote-sqlite-*.tar.gz
+            git-remote-sqlite.db

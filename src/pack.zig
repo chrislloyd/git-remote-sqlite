@@ -268,22 +268,66 @@ fn runGit(allocator: std.mem.Allocator, argv: []const []const u8, input: []const
 
 // ---
 
+/// Zlib counts in 32 bits, so bigger objects take a few calls
+const MAX_ZLIB_CHUNK = 1 << 30;
+
 pub fn inflate(allocator: std.mem.Allocator, data: []const u8, size: u64) PackError![]u8 {
     const result = try allocator.alloc(u8, std.math.cast(usize, size) orelse return error.PackFailed);
     errdefer allocator.free(result);
-    // Zlib wants somewhere to write even if there's nothing to
-    var none: [1]u8 = undefined;
-    var actual: c.uLongf = @intCast(result.len);
-    if (c.uncompress(if (result.len == 0) &none else result.ptr, &actual, data.ptr, @intCast(data.len)) != c.Z_OK) return error.PackFailed;
-    if (actual != result.len) return error.PackFailed;
-    return result;
+    var stream = std.mem.zeroes(c.z_stream);
+    if (c.inflateInit_(&stream, c.zlibVersion(), @sizeOf(c.z_stream)) != c.Z_OK) return error.PackFailed;
+    defer _ = c.inflateEnd(&stream);
+
+    // One spare byte at the end, to notice data that's longer than it should be
+    var spare: [1]u8 = undefined;
+    var input = data;
+    var output = result;
+    while (true) {
+        const out = if (output.len > 0) output else &spare;
+        const in_size: c_uint = @intCast(@min(input.len, MAX_ZLIB_CHUNK));
+        const out_size: c_uint = @intCast(@min(out.len, MAX_ZLIB_CHUNK));
+        stream.next_in = @constCast(input.ptr);
+        stream.avail_in = in_size;
+        stream.next_out = out.ptr;
+        stream.avail_out = out_size;
+        const status = c.inflate(&stream, c.Z_NO_FLUSH);
+        input = input[in_size - stream.avail_in ..];
+        const written = out_size - stream.avail_out;
+        if (written > output.len) return error.PackFailed;
+        output = output[written..];
+        switch (status) {
+            c.Z_OK => {},
+            c.Z_STREAM_END => return if (output.len == 0) result else error.PackFailed,
+            else => return error.PackFailed,
+        }
+    }
 }
 
 pub fn deflate(allocator: std.mem.Allocator, data: []const u8) PackError![]const u8 {
-    const buffer = try allocator.alloc(u8, c.compressBound(@intCast(data.len)));
-    var size: c.uLongf = @intCast(buffer.len);
-    if (c.compress(buffer.ptr, &size, data.ptr, @intCast(data.len)) != c.Z_OK) return error.PackFailed;
-    return buffer[0..size];
+    var stream = std.mem.zeroes(c.z_stream);
+    if (c.deflateInit_(&stream, c.Z_DEFAULT_COMPRESSION, c.zlibVersion(), @sizeOf(c.z_stream)) != c.Z_OK) return error.PackFailed;
+    defer _ = c.deflateEnd(&stream);
+
+    const buffer = try allocator.alloc(u8, c.deflateBound(&stream, @intCast(data.len)));
+    errdefer allocator.free(buffer);
+    var input = data;
+    var output = buffer;
+    while (true) {
+        const in_size: c_uint = @intCast(@min(input.len, MAX_ZLIB_CHUNK));
+        const out_size: c_uint = @intCast(@min(output.len, MAX_ZLIB_CHUNK));
+        stream.next_in = @constCast(input.ptr);
+        stream.avail_in = in_size;
+        stream.next_out = output.ptr;
+        stream.avail_out = out_size;
+        const status = c.deflate(&stream, if (in_size == input.len) c.Z_FINISH else c.Z_NO_FLUSH);
+        input = input[in_size - stream.avail_in ..];
+        output = output[out_size - stream.avail_out ..];
+        switch (status) {
+            c.Z_OK => {},
+            c.Z_STREAM_END => return buffer[0 .. buffer.len - output.len],
+            else => return error.PackFailed,
+        }
+    }
 }
 
 /// Fill `output` with the first bytes, and return how many there were
@@ -391,5 +435,20 @@ test "inflate undoes deflate" {
         const compressed = try deflate(allocator, data);
         try testing.expectEqualStrings(data, try inflate(allocator, compressed, data.len));
         try testing.expectError(error.PackFailed, inflate(allocator, compressed, data.len + 1));
+    }
+}
+
+test "inflate only accepts the size it's told" {
+    const allocator = testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    for ([_][]const u8{ "", "a", "hello" ** 5000 }) |data| {
+        const compressed = try deflate(arena.allocator(), data);
+        const result = try inflate(allocator, compressed, data.len);
+        defer allocator.free(result);
+        try testing.expectEqualStrings(data, result);
+        try testing.expectError(error.PackFailed, inflate(allocator, compressed, data.len + 1));
+        if (data.len > 0) try testing.expectError(error.PackFailed, inflate(allocator, compressed, data.len - 1));
+        try testing.expectError(error.PackFailed, inflate(allocator, compressed[0 .. compressed.len - 1], data.len));
     }
 }

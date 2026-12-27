@@ -3,7 +3,18 @@
     .version = "0.0.0",
     .fingerprint = 0xbb484d695971656d, // Changing this has security and trust implications.
     .minimum_zig_version = "0.14.0",
-    .dependencies = .{},
+    .dependencies = .{
+        .libgit2 = .{
+            .url = "https://github.com/libgit2/libgit2/archive/refs/tags/v1.9.8.tar.gz",
+            .hash = "N-V-__8AAKchOQGNuUF8R28Ju3faPYqJTWGaxujtCND-AZky",
+            .lazy = true,
+        },
+        .sqlite = .{
+            .url = "https://sqlite.org/2026/sqlite-amalgamation-3530200.zip",
+            .hash = "N-V-__8AALc_rgC04POe18O0LKFRm4ouQpLtL3riscEmWp-Q",
+            .lazy = true,
+        },
+    },
     .paths = .{
         "build.zig",
         "build.zig.zon",
