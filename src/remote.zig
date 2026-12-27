@@ -113,6 +113,15 @@ pub const Remote = struct {
             // Return empty list for empty repositories
         } else {
             for (ref_data) |ref| {
+                if (ref.target) |target| {
+                    // Like git, only offer HEAD to fetches
+                    if (for_push == null) try refs.append(.{
+                        .name = try allocator.dupe(u8, ref.name),
+                        .sha1 = "",
+                        .symref_target = try allocator.dupe(u8, target),
+                    });
+                    continue;
+                }
                 try refs.append(.{
                     .name = try allocator.dupe(u8, ref.name),
                     .sha1 = try allocator.dupe(u8, ref.sha),
@@ -211,6 +220,7 @@ pub const Remote = struct {
                 error.PackFailed => failure = "git couldn't pack the objects",
                 else => return Error.DatabaseError,
             };
+            try self.setDefaultBranch(results);
         }
 
         if (failure) |why| {
@@ -225,6 +235,17 @@ pub const Remote = struct {
         }
 
         return .{ .results = results };
+    }
+
+    /// Pick a default branch if there isn't one, or it's gone. The branch checked out where the
+    /// push came from is the best guess, as when cloning that repository.
+    fn setDefaultBranch(self: *Remote, results: []const protocol.Response.Push.PushResult) !void {
+        const current = try self.repo.currentBranch();
+        defer if (current) |name| self.repo.allocator.free(name);
+        const pushed = for (results) |result| {
+            if (result == .ok and std.mem.startsWith(u8, result.ok, "refs/heads/")) break result.ok;
+        } else "";
+        self.refs.ensureHead(current orelse "", pushed) catch return Error.DatabaseError;
     }
 
     /// Move one ref, and add the objects it needs to `walk`. Changes nothing if the result is an error.

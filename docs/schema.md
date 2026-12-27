@@ -35,6 +35,12 @@ An object is only here if everything it refers to is too, so a push can stop at 
 | `name` | TEXT | PRIMARY KEY | Symbolic reference name (e.g., 'HEAD') |
 | `target` | TEXT | NOT NULL, FOREIGN KEY REFERENCES git_refs(name) | Target reference path |
 
+`HEAD` is the default branch, which a clone checks out. A push sets it if it's missing or its branch is gone. To pick another:
+
+```sql
+UPDATE git_symbolic_refs SET target = 'refs/heads/main' WHERE name = 'HEAD';
+```
+
 **git_config**: Stores git configuration settings
 
 | Column | Type | Constraints | Description |

@@ -268,6 +268,15 @@ pub const Repository = struct {
         return self.allocator.dupe(u8, oid_str[0..40]) catch return GitError.RefResolveFailed;
     }
 
+    /// The branch that's checked out, even if it has no commits. Null if HEAD is detached.
+    pub fn currentBranch(self: *Repository) GitError!?[]const u8 {
+        var head: ?*c.git_reference = null;
+        if (c.git_reference_lookup(&head, self.raw.repo, "HEAD") < 0) return GitError.RefResolveFailed;
+        defer c.git_reference_free(head);
+        const target = c.git_reference_symbolic_target(head) orelse return null;
+        return try self.allocator.dupe(u8, std.mem.span(target));
+    }
+
     pub fn hasObject(self: *Repository, oid_str: []const u8) GitError!bool {
         const oid = try RawOid.fromStr(oid_str);
         const odb = try self.raw.getOdb();

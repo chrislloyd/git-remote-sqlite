@@ -49,6 +49,14 @@ Pull it back:
 git pull sqlite://myapp.db main
 ```
 
+Or clone it:
+
+```bash
+git clone sqlite://myapp.db
+```
+
+The first push picks the default branch, which is the one you have checked out. To change it, [update HEAD](docs/schema.md).
+
 All done! Fancy.
 
 ### 2. Configure Repository Settings

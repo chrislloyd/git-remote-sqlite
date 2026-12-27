@@ -42,6 +42,20 @@ assert_clones() {
 
 # --
 
+test_default_branch_is_kept() {
+  git init -q -b trunk r; cd r; commit a 1; git branch other
+  git push -q "$URL" other trunk || die "push failed"
+  [ "$(git ls-remote --symref "$URL" HEAD | sed -n 1p | cut -f1)" = "ref: refs/heads/trunk" ] || die "trunk isn't the default"
+  git clone -q "$URL" ../clone 2>err || die "clone failed"
+  [ -e ../clone/a ] || die "clone has no files"
+  # Someone else's checked out branch doesn't change it
+  git checkout -q other; commit b 1; git push -q "$URL" other
+  git ls-remote --symref "$URL" HEAD | grep -q "refs/heads/trunk" || die "a later push changed the default"
+  # Unless the default is gone
+  git push -q "$URL" :trunk
+  git ls-remote --symref "$URL" HEAD | grep -q "refs/heads/other" || die "default is still a deleted branch"
+}
+
 test_stale_push_is_rejected() {
   diverge
   if git push "$URL" main 2>err; then die "stale push was accepted"; fi

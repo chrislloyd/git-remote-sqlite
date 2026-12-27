@@ -643,8 +643,11 @@ pub const RefDatabase = struct {
         name: []const u8,
         sha: []const u8,
         ref_type: []const u8,
+        /// The ref this one points to, if it's symbolic
+        target: ?[]const u8 = null,
 
         pub fn deinit(self: Ref, allocator: std.mem.Allocator) void {
+            if (self.target) |target| allocator.free(target);
             allocator.free(self.name);
             allocator.free(self.sha);
             allocator.free(self.ref_type);
@@ -699,7 +702,7 @@ pub const RefDatabase = struct {
         }
 
         // Then, get symbolic refs and resolve them to their target SHA
-        var symref_stmt = self.db.prepare("SELECT s.name, r.sha, 'symbolic' FROM git_symbolic_refs s JOIN git_refs r ON s.target = r.name ORDER BY s.name") catch return DatabaseError.ReadFailed;
+        var symref_stmt = self.db.prepare("SELECT s.name, r.sha, 'symbolic', s.target FROM git_symbolic_refs s JOIN git_refs r ON s.target = r.name ORDER BY s.name") catch return DatabaseError.ReadFailed;
         defer symref_stmt.finalize();
         var symref_results = symref_stmt.execute();
 
@@ -707,11 +710,13 @@ pub const RefDatabase = struct {
             const name = symref_results.columnText(0) orelse continue;
             const sha = symref_results.columnText(1) orelse continue;
             const ref_type = symref_results.columnText(2) orelse continue;
+            const target = symref_results.columnText(3) orelse continue;
 
             refs.append(Ref{
                 .name = allocator.dupe(u8, name) catch return DatabaseError.ReadFailed,
                 .sha = allocator.dupe(u8, sha) catch return DatabaseError.ReadFailed,
                 .ref_type = allocator.dupe(u8, ref_type) catch return DatabaseError.ReadFailed,
+                .target = allocator.dupe(u8, target) catch return DatabaseError.ReadFailed,
             }) catch return DatabaseError.ReadFailed;
         }
 
@@ -732,6 +737,17 @@ pub const RefDatabase = struct {
         self.db.execParams("DELETE FROM git_refs WHERE name = ?", &[_][]const u8{name}) catch return DatabaseError.WriteFailed;
     }
 
+    /// Make sure HEAD points to a branch, if there are any. Prefers `first`, then `second`.
+    pub fn ensureHead(self: *Self, first: []const u8, second: []const u8) DatabaseError!void {
+        self.db.execParams(
+            \\INSERT OR REPLACE INTO git_symbolic_refs (name, target)
+            \\SELECT 'HEAD', name FROM git_refs
+            \\WHERE name GLOB 'refs/heads/*' AND NOT EXISTS (
+            \\    SELECT 1 FROM git_symbolic_refs s JOIN git_refs r ON r.name = s.target WHERE s.name = 'HEAD'
+            \\)
+            \\ORDER BY name = ?1 DESC, name = ?2 DESC, name LIMIT 1
+        , &[_][]const u8{ first, second }) catch return DatabaseError.WriteFailed;
+    }
 
 };
 

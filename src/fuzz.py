@@ -51,6 +51,8 @@ def verify(dir, sql, bare):
         git(a, "fsck", "--full")
     if out(a, "show-ref", check=False) != out(b, "show-ref", check=False):
         raise Mismatch("clones have different refs")
+    if out(a, "for-each-ref", "refs/heads") and not out(a, "ls-remote", sql, "HEAD"):
+        raise Mismatch("there are branches, but no default one")
     x, y = (out(d, "rev-list", "--objects", "--all", "--no-object-names", check=False) for d in (a, b))
     if sorted(x.split()) != sorted(y.split()):
         raise Mismatch("clones have different objects")
@@ -65,7 +67,7 @@ class Differential:
         self.r, self.dir, self.log = random.Random(seed), dir, []
         self.sql, self.bare = f"sqlite://{dir}/remote.db", f"file://{dir}/remote.git"
         git(dir, "init", "-q", "--bare", "remote.git")
-        # The database doesn't store HEAD, so it has no current branch to protect
+        # The database picks another default branch when it's deleted
         git(f"{dir}/remote.git", "config", "receive.denyDeleteCurrent", "ignore")
         self.clones = [f"{dir}/c{i}" for i in range(3)]
         for c in self.clones:
