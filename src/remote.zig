@@ -4,6 +4,7 @@ const protocol = @import("protocol.zig");
 const git = @import("git.zig");
 const transport = @import("transport.zig");
 const cmd = @import("cmd.zig");
+const stats = @import("stats.zig");
 
 // ---
 
@@ -372,6 +373,8 @@ pub fn run(allocator: std.mem.Allocator, process: cmd.Process) !void {
     defer protocol_handler.deinit();
 
     try protocol_handler.run(&remote);
+
+    if (process.env.get("GIT_REMOTE_SQLITE_STATS")) |path| try stats.write(path);
 }
 
 // Tests

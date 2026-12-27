@@ -1,5 +1,6 @@
 const std = @import("std");
 const assert = std.debug.assert;
+const stats = &@import("stats.zig").stats;
 
 // ---
 
@@ -98,6 +99,7 @@ pub const RawOdbObject = struct {
     obj: *c.git_odb_object,
 
     pub fn read(odb: *c.git_odb, oid: *const RawOid) GitError!RawOdbObject {
+        stats.repo_read += 1;
         var obj: ?*c.git_odb_object = null;
         if (c.git_odb_read(&obj, odb, &oid.oid) < 0) {
             return GitError.ObjectLookupFailed;
@@ -199,6 +201,7 @@ pub fn resolveRefRaw(repo: *RawRepository, ref_name: [:0]const u8) GitError!RawO
 }
 
 pub fn writeObjectRaw(repo: *RawRepository, obj_type: []const u8, data: []const u8) GitError!RawOid {
+    stats.repo_written += 1;
     const odb = repo.getOdb() catch return GitError.ObjectReadFailed;
     defer c.git_odb_free(odb);
 
@@ -400,6 +403,7 @@ pub const ObjectIterator = struct {
             return GitError.ObjectLookupFailed;
         }
 
+        stats.repo_read += 1;
         switch (object_type) {
             c.GIT_OBJECT_BLOB => {},
             c.GIT_OBJECT_COMMIT => try self.queueCommit(odb, oid),

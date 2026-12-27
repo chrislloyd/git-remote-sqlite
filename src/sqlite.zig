@@ -1,6 +1,7 @@
 const std = @import("std");
 const assert = std.debug.assert;
 const builtin = @import("builtin");
+const stats = &@import("stats.zig").stats;
 const c = @cImport({
     @cInclude("sqlite3.h");
 });
@@ -478,6 +479,7 @@ pub const ObjectDatabase = struct {
 
     /// Write a git object to the database
     pub fn writeObject(self: *Self, sha: []const u8, object_type: ObjectType, data: []const u8) DatabaseError!void {
+        stats.db_written += 1;
         var stmt = self.db.prepare("INSERT OR REPLACE INTO git_objects (sha, type, data) VALUES (?, ?, ?)") catch return DatabaseError.WriteFailed;
         defer stmt.finalize();
 
@@ -494,6 +496,7 @@ pub const ObjectDatabase = struct {
 
     /// Check if an object exists
     pub fn hasObject(self: *Self, sha: []const u8) DatabaseError!bool {
+        stats.db_checked += 1;
         var stmt = self.db.prepare("SELECT 1 FROM git_objects WHERE sha = ?") catch return DatabaseError.ReadFailed;
         defer stmt.finalize();
 
@@ -504,6 +507,7 @@ pub const ObjectDatabase = struct {
 
     /// Read object data by SHA
     pub fn readObject(self: *Self, allocator: std.mem.Allocator, sha: []const u8) DatabaseError!?Object {
+        stats.db_read += 1;
         var stmt = self.db.prepare("SELECT type, data FROM git_objects WHERE sha = ?") catch return DatabaseError.ReadFailed;
         defer stmt.finalize();
 

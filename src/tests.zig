@@ -9,5 +9,6 @@ comptime {
     _ = @import("protocol.zig");
     _ = @import("remote.zig");
     _ = @import("sqlite.zig");
+    _ = @import("stats.zig");
     _ = @import("transport.zig");
 }
