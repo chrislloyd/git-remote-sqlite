@@ -13,13 +13,14 @@ jobs:
     permissions:
       contents: write
     strategy:
+      fail-fast: false
       matrix:
         include:
           - os: ubuntu-latest
             target: x86_64-linux
-          - os: macos-latest
+          - os: macos-15 # Zig 0.14 can't link on macOS 26
             target: x86_64-macos
-          - os: macos-latest
+          - os: macos-15 # Zig 0.14 can't link on macOS 26
             target: aarch64-macos
 
     steps:
@@ -38,7 +39,7 @@ jobs:
           sudo apt-get install -y sqlite3 libsqlite3-dev libgit2-dev
 
       - name: Install dependencies (macOS)
-        if: matrix.os == 'macos-latest'
+        if: startsWith(matrix.os, 'macos')
         run: |
           brew install sqlite libgit2
 
