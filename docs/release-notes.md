@@ -2,7 +2,7 @@ The version before this could lose work. If you use it, update.
 
 **Fixed**
 - Pushes no longer overwrite someone else's commits, or drop history, tags or merged branches
-- Every kind of git object comes back as it went in, so any repository can be stored
+- Submodules, empty files, annotated tags and unusual objects come back as they went in
 - `--force-with-lease`, `--atomic` and `--dry-run` do what they say
 - If two people push at once, the second waits its turn
 
