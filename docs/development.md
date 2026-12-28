@@ -60,4 +60,6 @@ A failure prints the seed that replays it. Any difference from git is a bug here
 zig build release
 ```
 
-This builds the download for every platform, whichever one you're on. On each push to main, GitHub runs them on machines that only have git (`src/smoke.sh`), then runs the tests and fuzzer on them. Pushing a `v*` tag does the same, then drafts a release with the files.
+This builds the download for every platform, whichever one you're on. On each push to main, GitHub runs them on machines that only have git (`src/smoke.sh`), then runs the tests and fuzzer on them.
+
+To release, update `docs/release-notes.md`, then make a pre-release on GitHub with a new `v*` tag. Once everything passes, the files and notes are added and it becomes the latest release.

@@ -118,21 +118,25 @@ jobs:
 
       - run: python3 src/bench.py bin/git-remote-sqlite --growth --heavy 1 --light 3
 
+  # Making a release on GitHub adds the tag, which starts this. The files go on once they've passed.
   release:
     if: github.ref_type == 'tag'
     needs: [test, try-download]
     runs-on: ubuntu-latest
     permissions:
       contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ github.ref_name }}
     steps:
+      - uses: actions/checkout@v4
+
       - uses: actions/download-artifact@v4
         with:
           name: download
+          path: download
 
-      - uses: softprops/action-gh-release@v1
-        with:
-          draft: true
-          generate_release_notes: true
-          files: |
-            git-remote-sqlite-*.tar.gz
-            git-remote-sqlite.db
+      - run: |
+          gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" --verify-tag --prerelease --title "${TAG#v}" --notes ""
+          gh release upload "$TAG" download/* --clobber
+          gh release edit "$TAG" --notes-file docs/release-notes.md --prerelease=false --latest

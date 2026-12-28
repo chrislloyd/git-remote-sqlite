@@ -250,9 +250,10 @@ fn build_release(b: *std.Build, release_step: *std.Build.Step) void {
         });
         exe.root_module.strip = true;
 
+        // Extracting this shouldn't replace someone's own LICENSE
         const files = b.addWriteFiles();
         _ = files.addCopyFile(exe.getEmittedBin(), "git-remote-sqlite");
-        _ = files.addCopyFile(b.path("LICENSE"), "LICENSE");
+        _ = files.addCopyFile(b.path("LICENSE"), "LICENSE-git-remote-sqlite");
         if (!b.systemIntegrationOption("git2", .{})) {
             if (b.lazyDependency("libgit2", .{})) |libgit2| {
                 _ = files.addCopyFile(libgit2.path("COPYING"), "LICENSE-libgit2");
@@ -264,7 +265,7 @@ fn build_release(b: *std.Build, release_step: *std.Build.Step) void {
         const archive = tar.addOutputFileArg(name);
         tar.addArg("-C");
         tar.addDirectoryArg(files.getDirectory());
-        tar.addArg(".");
+        tar.addArgs(&.{ "git-remote-sqlite", "LICENSE-git-remote-sqlite", "LICENSE-libgit2" });
         release_step.dependOn(&b.addInstallFile(archive, name).step);
     }
 }
